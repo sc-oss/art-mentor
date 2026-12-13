@@ -38,6 +38,3 @@ front/tsconfig.app.tsbuildinfo
 .idea/
 .vscode/*
 !.vscode/extensions.json
-
-# 网络受限时的 API 上传兜底脚本（含一次性用途，不入库）
-scripts/gh_upload_api.py
