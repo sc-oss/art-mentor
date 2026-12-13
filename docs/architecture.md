@@ -1,0 +1,198 @@
+# art-mentor 架构说明
+
+> 面向要改代码的人。回答三个问题：**一次请求怎么流动**、**每个文件负责什么**、**改动会牵动哪里**。
+> 学习顺序与改造路线见 [learning-roadmap.md](learning-roadmap.md)。
+
+---
+
+## 1. 分层与依赖方向
+
+```
+front/  (Vue3 + TS)
+   │  SSE over HTTP
+   ▼
+app/backend/   ← HTTP 边界：路由、Pydantic 模型、SSE 桥接、取消
+   │  只依赖 app.agent 的公开 API（AgentRuntime）
+   ▼
+app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆、模型
+   │
+   ▼
+外部依赖：DashScope(模型/向量化) · 博查(联网) · Milvus/Postgres/Redis(可选)
+```
+
+**依赖是单向的**：`backend` 可以 import `agent`，`agent` 绝不 import `backend`。
+所以你可以把 `app/agent` 整个抽出来当 SDK 用（`scripts/smoke_agent.py` 就是这么用的，
+它完全不经过 HTTP）。
+
+---
+
+## 2. 一次请求的完整时序
+
+```
+① 前端 Composer.vue 回车
+      ↓ client.ts: fetch('/api/v1/chat/stream') + getReader() + 按 \n\n 切分
+② chat_router.stream()
+      ↓ 校验 ChatRequest；返回 StreamingResponse(media_type="text/event-stream")
+      ↓ 响应头带 X-Accel-Buffering: no（防止反向代理缓冲）
+③ ChatService.stream_events()
+      ├─ 立刻 yield {"type":"status"}
+      ├─ 起后台线程：threading.Thread(target=worker)
+      ├─ 线程内同步跑 runtime.stream(...)
+      └─ 节点里 emit() → run_coroutine_threadsafe → asyncio.Queue → async for 取出 → yield
+④ AgentRuntime.stream()
+      ├─ prepare：合并配置(user_id/thread_id/max_iterations) + 取记忆上下文
+      ├─ create_initial_state(...)  ← 组装 VolunteerState
+      └─ graph.stream(state, config, stream_mode="updates")
+⑤ LangGraph 调度（关键：superstep 语义）
+      superstep 1: intent
+      superstep 2: profile
+      superstep 3: plan
+      superstep 4: web_search ∥ local_rag     ← 同一 superstep，真正的并行
+      superstep 5: fuse                        ← 两条入边都满足才执行，故只执行一次
+      superstep 6: recommend
+      superstep 7: reflect 或 finalize（条件边）
+      （若 reflect：回到 superstep 4，但 iteration+1，直到达到 max_iterations）
+⑥ 每个节点 emit 事件 → SSE 下发
+⑦ 线程结束 → emit {"type":"final"} → emit {"type":"done"} → 主协程 break
+⑧ finally: stop_event.set()（即使客户端已断开，也让线程尽快收尾）
+```
+
+### 事件类型与产生者
+
+| 事件 | 产生位置 | 前端消费 |
+| --- | --- | --- |
+| `status` | ChatService（立即发） | 显示"已接收" |
+| `route` | `nodes.intent` | 显示走了志愿链路还是闲聊 |
+| `phase` | 所有节点的 `_phase()` | `PhaseTimeline` 步骤条 |
+| `profile` | `nodes.profile` | 左栏画像 + 追问 |
+| `sources` | `nodes.web_search` / `local_rag` | `SourceList` |
+| `recommendation` | `nodes.recommend` | `RecommendationPanel`（冲稳保） |
+| `final` | ChatService（线程结束时） | 正文气泡 + 引用上标 |
+| `error` | 任意异常 | 错误提示（**HTTP 仍是 200**） |
+| `done` | ChatService | 收尾、复位 loading |
+
+> `done` 是**客户端可见**的结束哨兵。曾经的 bug：服务端把它当内部信号直接 break，
+> 前端永远等不到收尾 —— 现在先 `yield` 再 break。
+
+---
+
+## 3. 十个节点各自干什么
+
+| 节点 | 输入 | 做什么 | 写 state | 降级策略 |
+| --- | --- | --- | --- | --- |
+| `intent` | query | 判断是否与志愿填报相关 | `route` `intent_category` `intent_reason` | 正则关键词 `rule_intent()` |
+| `chitchat` | query | 普通对话（不相关分支） | `answer` | 固定兜底话术 |
+| `profile` | query+记忆 | 抽取/合并考生画像，补综合分估算 | `profile` `profile_missing` `follow_up_questions` | 保留已有画像，missing 用固定字段表 |
+| `plan` | profile | 生成 web/local 两路检索词 | `plan` `search_plan` | `default_search_plan()` 规则生成 |
+| `web_search` | search_plan | 博查检索 → 结构化证据（可信度分级） | `web_evidence` `retrieval_stats` `web_search_trace` | 空结果继续跑 |
+| `local_rag` | search_plan | 本地知识库检索 → 结构化证据 | `local_evidence` `retrieval_stats` `local_rag_trace` | 向量不可用退关键词检索 |
+| `fuse` | 两路证据 | 去重、交叉验证、冲突审计、建 source_index | `evidence_pool` `source_index` `audit_flags` `gaps` | 无证据时返回固定缺口提示 |
+| `recommend` | 证据池+画像 | 产出冲/稳/保三档结构化建议 | `recommendations` `recommendation_summary` `needs_more` | 无证据→给"需补充信息"文案 |
+| `reflect` | gaps | 针对缺口生成补充检索计划 | `supplementary_queries` `iteration+1` | 用规则计划补位 |
+| `finalize` | 全部 | 写 Markdown 正文 + 引用校验 + 参考资料 | `answer` | `_fallback_answer()` 用结构化数据拼 |
+
+**引用编号规则**：`WEB{轮次}_{查询序号}-{结果序号}`，如 `WEB2_1-3` 表示第 2 轮第 1 条查询的第 3 条结果；
+本地是 `LOC`。`finalize` 会用 `source_index` 校验合法性，**非法引用直接删除**，
+并在文末自动追加"参考资料"区（按正文引用顺序）。
+
+---
+
+## 4. 文件职责速查
+
+### 后端 · HTTP 层
+| 文件 | 职责 |
+| --- | --- |
+| [main.py](../main.py) | 启动入口，读 `.env` 的 HOST/PORT，调 uvicorn |
+| [app_main.py](../app/app_main.py) | `create_app()`：CORS、lifespan（关闭 checkpointer）、挂 5 个路由 |
+| [config/settings.py](../app/backend/config/settings.py) | Web 层设置（pydantic-settings），**只管服务，不管 Agent 参数** |
+| [router/health_router.py](../app/backend/router/health_router.py) | `/health`（轻）、`/health/deep`（真探测依赖） |
+| [router/chat_router.py](../app/backend/router/chat_router.py) | 对话主接口：SSE 流式、一次性、历史、重置、画像 |
+| [router/knowledge_router.py](../app/backend/router/knowledge_router.py) | 知识库：状态、检索、灌库 |
+| [router/meta_router.py](../app/backend/router/meta_router.py) | 下拉选项 + 起手问题；画像的等价入口 |
+| [schemas/chat.py](../app/backend/schemas/chat.py) | 所有请求/响应模型（**改字段必改这里**） |
+| [service/chat_service.py](../app/backend/service/chat_service.py) | HTTP↔图 的桥：单例、线程+队列、取消、事件白名单 |
+
+### Agent 层
+| 文件 | 职责 |
+| --- | --- |
+| [config.py](../app/agent/config.py) | `AppConfig`（frozen dataclass）与加载顺序：**env > config.json > 默认** |
+| [state.py](../app/agent/state.py) | `VolunteerState` 定义、`create_initial_state`、reducer |
+| [prompts.py](../app/agent/prompts.py) | 9 个 system prompt，首行 `【任务:xxx】` 标签 |
+| [llm.py](../app/agent/llm.py) | 模型工厂（tongyi/openai/mock）、`invoke_text`、JSON 兜底、离线 Mock |
+| [nodes.py](../app/agent/nodes.py) | 10 个节点实现 + 规则意图 + JSON 解析 + 引用校验 |
+| [graph.py](../app/agent/graph.py) | 节点注册、条件边、并行扇出/汇聚、编译 |
+| [runtime.py](../app/agent/runtime.py) | 运行时装配：记忆/rag/checkpointer/图，对外提供 stream/run/history |
+| [tools.py](../app/agent/tools.py) | 博查搜索、知识库检索、综合分折算、检索计划兜底 |
+| [checkpointer.py](../app/agent/checkpointer.py) | postgres → redis → memory 降级；连接生命周期 |
+
+### RAG
+| 文件 | 职责 |
+| --- | --- |
+| [rag/core.py](../app/agent/rag/core.py) | `RAGSystem`：milvus/local 双后端、检索、灌库、统计 |
+| [rag/embeddings.py](../app/agent/rag/embeddings.py) | DashScope 兼容模式向量化（1536 维），带缓存 |
+| [rag/local_store.py](../app/agent/rag/local_store.py) | SQLite + NumPy 本地向量库；中文二元组关键词兜底 |
+| [rag/ingest.py](../app/agent/rag/ingest.py) | 灌库 CLI：`--path/--rebuild/--stats/--search` |
+
+### Memory
+| 文件 | 职责 |
+| --- | --- |
+| [memory/manager.py](../app/agent/memory/manager.py) | `MemoryManager` 门面（上层只认它） |
+| [memory/base.py](../app/agent/memory/base.py) | `MemoryType` / `MemoryEntry` / `BaseMemory` 抽象 |
+| [memory/sqlite_store.py](../app/agent/memory/sqlite_store.py) | 本地兜底存储（4 张表） |
+| [memory/backends.py](../app/agent/memory/backends.py) | Redis 短期 / Postgres 长期（连不上就降级） |
+
+### 前端
+| 文件 | 职责 |
+| --- | --- |
+| [front/src/types.ts](../front/src/types.ts) | **后端契约的 TS 镜像**，含 SSE 事件联合类型、阶段中文名 |
+| [front/src/api/client.ts](../front/src/api/client.ts) | 9 个接口客户端；`streamChat` 手工 SSE 解析（含跨 chunk 缓冲） |
+| [front/src/App.vue](../front/src/App.vue) | 编排：状态、事件分发、持久化、引用联动 |
+| [components/PhaseTimeline.vue](../front/src/components/PhaseTimeline.vue) | 8 节点进度条 |
+| [components/RecommendationPanel.vue](../front/src/components/RecommendationPanel.vue) | 冲/稳/保卡片 |
+| [components/SourceList.vue](../front/src/components/SourceList.vue) | 来源列表 + 引用高亮定位 |
+| [components/ChatSidebar.vue](../front/src/components/ChatSidebar.vue) | 画像表单、知识库状态、起手问题 |
+| [utils/markdown.ts](../front/src/utils/markdown.ts) | 轻量 Markdown→HTML（转义防 XSS）+ 引用上标 |
+
+---
+
+## 5. 配置体系（两套，别搞混）
+
+| 层 | 加载器 | 覆盖顺序 | 管什么 |
+| --- | --- | --- | --- |
+| Web 层 | `AppSettings`（pydantic-settings） | 真实环境变量 > `.env` > 默认 | HOST/PORT/CORS/日志 |
+| Agent 层 | `AppConfig.from_file()` | 环境变量 > `config.json` > 默认 | 模型、检索、记忆、存储、RAG |
+
+Agent 层的 `config.py` **在模块导入时就 load_dotenv**，所以 CLI、脚本、服务读的是同一份配置
+（早期版本忘了这一步，导致命令行灌库读不到 Key）。
+
+请求级覆盖走 `config.with_overrides(user_id=..., thread_id=..., max_iterations=...)`，
+**不会**污染全局配置（frozen dataclass + `dataclasses.replace`）。
+
+---
+
+## 6. 降级矩阵（为什么没装 Milvus 也能跑）
+
+| 能力 | 首选 | 降级 | 触发条件 |
+| --- | --- | --- | --- |
+| 会话状态 | Postgres checkpointer | Redis → 内存 | 地址为空或 TCP 不通 |
+| 短期记忆 | Redis list+TTL | SQLite | 同上 |
+| 长期记忆 | Postgres | SQLite | 同上 |
+| 语义检索 | Milvus | 本地向量库（SQLite+NumPy） | `ENABLE_MILVUS=false` 或 host 为空/不可达 |
+| 向量化 | DashScope 1536 维 | 关键词检索（中文二元组） | 无 Key 或调用失败（结果缓存 5 分钟） |
+| 联网搜索 | 博查 | 空结果 + 审计提示 | 无 Key / 额度用尽 / 网络失败 |
+| 模型 | ChatTongyi | Mock（离线样例） | `LLM_PROVIDER=mock`；真实调用失败时节点走规则兜底 |
+| 最终答复 | 模型生成 | `_fallback_answer()` 结构化拼接 | 模型调用失败 |
+
+**设计意图**：任何单点故障都不该让整条链路 500。你可以在 `/health/deep` 里看到**实际生效**的后端。
+
+---
+
+## 7. 已知约束
+
+1. **单进程单例**：`ChatService` 是 `lru_cache(maxsize=1)` 的进程级单例；图与会话状态共享。
+   多 worker 部署需要重新设计（会话亲和或外部 checkpointer + 无状态 worker）。
+2. **checkpointer=memory 时重启丢 LangGraph 状态**：对话历史仍在 SQLite（`data/art_mentor.db`），
+   多轮上下文靠短期记忆注入，不依赖图的持久状态。
+3. **节点级流式**：无 token 级打字机效果（见 roadmap 第 5 节第 2 条）。
+4. **无鉴权**：接口没有身份校验，`user_id` 由客户端自报。
+5. **本地向量库上限**：数千到数万条分块（本项目 42 条），再大要走 Milvus。

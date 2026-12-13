@@ -1,0 +1,1005 @@
+"""LangGraph 节点实现。
+
+链路设计（对应需求）：
+    intent ──不相关──> chitchat ──> END
+        └──相关──> profile -> plan ─┬─> web_search ─┐
+                                    └─> local_rag  ─┴─> fuse -> recommend ─┬─> finalize -> END
+                                                                           └─> reflect ─> web_search / local_rag
+
+每个节点只写自己负责的字段；`messages` 用 add_messages reducer，其余字段为 last-write-wins。
+节点内的 LLM 调用全部走 `invoke_text`，失败时回落到规则实现，保证链路不中断。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Sequence
+
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.runnables import RunnableConfig
+
+from .config import AppConfig
+from .llm import LLMError, build_chat_model, invoke_text, task_prompt
+from .rag import RAGSystem
+from .state import VolunteerState, merge_unique
+from .tools import (
+    default_search_plan,
+    estimate_comprehensive_score,
+    knowledge_base_search,
+    web_search,
+)
+
+logger = logging.getLogger("art_mentor.nodes")
+
+# 事件推送的线程本地兜底：SSE 消费者通常通过 config["configurable"]["emit"] 传入，
+# 但在直接调用节点（如脚本自测）时用线程本地更方便。
+_EMIT_LOCAL = threading.local()
+
+# --------------------------------------------------------------------------- #
+# 节点中文名（SSE 事件与前端时间线共用）
+# --------------------------------------------------------------------------- #
+NODE_LABELS: Dict[str, str] = {
+    "intent": "意图识别",
+    "chitchat": "自由对话",
+    "profile": "考生画像",
+    "plan": "检索规划",
+    "web_search": "联网检索",
+    "local_rag": "知识库检索",
+    "fuse": "证据融合",
+    "recommend": "志愿推荐",
+    "finalize": "撰写建议",
+    "reflect": "补充检索",
+}
+
+NODE_ORDER = ["intent", "profile", "plan", "web_search", "local_rag", "fuse", "recommend", "finalize"]
+
+# --------------------------------------------------------------------------- #
+# 规则兜底：关键词判定
+# --------------------------------------------------------------------------- #
+RELATED_KEYWORDS = [
+    "志愿", "填报", "院校", "学校", "专业", "录取", "投档", "批次", "提前批", "本科批",
+    "分数线", "投档线", "位次", "排名", "一分一段", "线差", "综合分", "折算", "统考", "联考",
+    "校考", "合格证", "艺考", "艺术类", "美术", "音乐", "舞蹈", "表演", "播音", "编导",
+    "书法", "美院", "设计", "绘画", "雕塑", "动画", "调剂", "征集志愿", "滑档", "退档",
+    "招生简章", "招生计划", "校考成绩", "专业级差", "选科", "梯度", "冲稳保", "报考", "报志愿",
+]
+CHITCHAT_KEYWORDS = [
+    "你好", "您好", "在吗", "谢谢", "再见", "天气", "笑话", "你是谁", "讲个", "无聊", "吃了吗",
+]
+
+
+def rule_intent(query: str) -> tuple[bool, str, float]:
+    """关键词规则判定，返回 (是否相关, 理由, 置信度)。"""
+    text = (query or "").strip()
+    if not text:
+        return False, "空输入", 0.3
+    hits = [word for word in RELATED_KEYWORDS if word in text]
+    if hits:
+        year_hit = re.search(r"20\d{2}\s*年?", text)
+        reason = f"命中志愿填报关键词：{'、'.join(hits[:4])}"
+        if year_hit:
+            reason += f"（含年份 {year_hit.group(0)}）"
+        return True, reason, min(0.95, 0.7 + 0.05 * len(hits))
+    if any(word in text for word in CHITCHAT_KEYWORDS) and len(text) <= 20:
+        return False, "属于问候或闲聊", 0.8
+    # 与艺考无关的短句（如「今天心情不好」）交给模型判断，规则给弱相关
+    return False, "未命中志愿填报关键词", 0.5
+
+
+# --------------------------------------------------------------------------- #
+# 工具函数
+# --------------------------------------------------------------------------- #
+_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
+_CITATION_RE = re.compile(r"\[([A-Z]+\d+_\d+-\d+)\]")
+
+
+def extract_json(text: str) -> Optional[Dict[str, Any]]:
+    """从模型输出里稳健地取出 JSON 对象（容忍 ``` 围栏与前后废话）。"""
+    if not text:
+        return None
+    candidates: List[str] = []
+    for match in _JSON_BLOCK_RE.findall(text):
+        candidates.append(match)
+    candidates.append(text)
+    # 再尝试截取最外层花括号
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(text[start : end + 1])
+    for candidate in candidates:
+        candidate = candidate.strip()
+        if not candidate:
+            continue
+        try:
+            payload = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            return payload
+    return None
+
+
+def _as_list(value: Any) -> List[Any]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, list):
+        return value
+    if isinstance(value, (tuple, set)):
+        return list(value)
+    return [value]
+
+
+def _clean_str_list(value: Any, limit: int = 6) -> List[str]:
+    items: List[str] = []
+    for item in _as_list(value):
+        if isinstance(item, dict):
+            item = item.get("query") or item.get("question") or item.get("text") or ""
+        text = str(item or "").strip()
+        if text and text not in items:
+            items.append(text)
+    return items[:limit]
+
+
+def _reliability_of(domain: str, source_type: str) -> str:
+    domain = (domain or "").lower()
+    if source_type == "local":
+        return "高"  # 本地知识库为人工整理的政策与规则文件
+    if domain.endswith(".gov.cn") or domain.endswith(".edu.cn") or "zsb" in domain or "jyt" in domain:
+        return "高"
+    if any(key in domain for key in ("gaokao", "eol.cn", "people.com.cn", "xinhuanet", "chinanews")):
+        return "中"
+    return "低"
+
+
+def _format_records_for_prompt(records: Sequence[Dict[str, Any]]) -> str:
+    lines: List[str] = []
+    for record in records:
+        lines.append(
+            f"[{record['source_id']}] 标题：{record.get('title', '')}\n"
+            f"    链接：{record.get('url') or record.get('doc_id') or ''}\n"
+            f"    摘要：{str(record.get('snippet') or '')[:500]}"
+        )
+    return "\n".join(lines) if lines else "（无）"
+
+
+def _format_evidence_for_prompt(evidence: Sequence[Dict[str, Any]]) -> str:
+    lines: List[str] = []
+    for item in evidence:
+        points = "；".join(_clean_str_list(item.get("key_points"), 4))
+        lines.append(
+            f"- {item.get('source_id')}｜可靠性：{item.get('reliability', '未知')}"
+            f"｜相关度：{item.get('relevance', '')}\n  要点：{points or item.get('summary', '')}"
+        )
+    return "\n".join(lines) if lines else "（无）"
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+class VolunteerNodes:
+    """节点集合：持有配置与依赖（记忆、RAG、模型缓存）。"""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        memory: Any = None,
+        rag: Optional[RAGSystem] = None,
+        llm_factory: Callable[..., Any] = build_chat_model,
+    ) -> None:
+        self.config = config
+        self.memory = memory
+        self.rag = rag
+        self._llm_factory = llm_factory
+        self._models: Dict[str, Any] = {}
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------------ 基础
+    def _llm(self, task: str, temperature: float = 0.2) -> Any:
+        """按任务缓存模型实例（ChatTongyi 构造有一定开销）。"""
+        key = f"{task}:{temperature}"
+        with self._lock:
+            if key not in self._models:
+                self._models[key] = self._llm_factory(self.config, task=task, temperature=temperature)
+            return self._models[key]
+
+    def _call(
+        self, task: str, user_prompt: str, *, temperature: float = 0.2
+    ) -> tuple[Optional[Dict[str, Any]], str]:
+        """调用模型并尝试解析 JSON。返回 (payload, raw_text)。"""
+        try:
+            model = self._llm(task, temperature)
+            raw = invoke_text(model, task_prompt(task), user_prompt, retries=self.config.llm_max_retries)
+        except LLMError as exc:
+            logger.warning("节点 %s 模型调用失败，使用规则兜底：%s", task, exc)
+            return None, ""
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("节点 %s 模型调用异常，使用规则兜底：%s: %s", task, type(exc).__name__, exc)
+            return None, ""
+        return extract_json(raw), raw
+
+    def _emit(self, config: Optional[RunnableConfig], event: Dict[str, Any]) -> None:
+        """把事件推给 SSE 消费者（优先取本次运行的 config，其次取线程本地兜底）。"""
+        callback = None
+        if config:
+            try:
+                callback = (config.get("configurable") or {}).get("emit")
+            except Exception:  # noqa: BLE001
+                callback = None
+        if not callable(callback):
+            callback = getattr(_EMIT_LOCAL, "callback", None)
+        if not callable(callback):
+            return
+        try:
+            callback(event)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("事件推送失败（不影响主流程）：%s", exc)
+
+    def _phase(
+        self, config: Optional[RunnableConfig], node: str, message: str, **extra: Any
+    ) -> None:
+        index = NODE_ORDER.index(node) + 1 if node in NODE_ORDER else 0
+        self._emit(
+            config,
+            {
+                "type": "phase",
+                "node": node,
+                "message": message,
+                "label": NODE_LABELS.get(node, node),
+                "index": index,
+                "total": len(NODE_ORDER),
+                **extra,
+            },
+        )
+
+    def _memory_context(self, state: VolunteerState) -> str:
+        if not self.config.enable_memory or self.memory is None:
+            return str(state.get("memory_context") or "")
+        user_id = str(state.get("user_id") or self.config.user_id)
+        thread_id = str(state.get("thread_id") or self.config.thread_id)
+        tenant_id = str(state.get("tenant_id") or self.config.tenant_id)
+        try:
+            return self.memory.build_personalized_prompt_context(
+                user_id=user_id,
+                thread_id=thread_id,
+                query=str(state.get("query") or ""),
+                tenant_id=tenant_id,
+                max_memories=self.config.memory_top_k,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("记忆上下文构建失败：%s", exc)
+            return str(state.get("memory_context") or "")
+
+    # ================================================================== 1. 意图
+    def intent(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        """判断输入是否与艺术生志愿填报相关。"""
+        query = str(state.get("query") or "").strip()
+        self._phase(config, "intent", "正在判断问题类型…")
+        rule_related, rule_reason, rule_confidence = rule_intent(query)
+
+        payload, _raw = self._call(
+            "intent",
+            f"用户输入：{query}\n规则引擎初判：{'相关' if rule_related else '不相关'}（{rule_reason}）\n"
+            f"请按要求输出 JSON。",
+            temperature=0.0,
+        )
+        payload = payload or {}
+        related = payload.get("related")
+        related = rule_related if related is None else bool(related)
+        reason = str(payload.get("reason") or rule_reason)
+        category = str(payload.get("category") or ("志愿填报" if related else "闲聊"))
+        try:
+            confidence = float(payload.get("confidence", rule_confidence))
+        except (TypeError, ValueError):
+            confidence = rule_confidence
+
+        route = "volunteer" if related else "chitchat"
+        logger.info("意图判定 route=%s category=%s reason=%s", route, category, reason)
+        self._emit(
+            config,
+            {"type": "route", "route": route, "category": category, "reason": reason},
+        )
+        return {
+            "route": route,
+            "intent_category": category,
+            "intent_reason": reason,
+            "intent_confidence": max(0.0, min(1.0, confidence)),
+            "messages": [HumanMessage(content=query)] if query else [],
+            "phase": "intent_done",
+        }
+
+    # ================================================================== 2. 闲聊
+    def chitchat(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        """不相关输入的普通对话。"""
+        query = str(state.get("query") or "")
+        self._phase(config, "chitchat", "正在回复…")
+        memory_context = self._memory_context(state)
+        prompt = f"{memory_context}\n\n用户说：{query}" if memory_context else f"用户说：{query}"
+        answer = ""
+        try:
+            model = self._llm("chitchat", 0.6)
+            answer = invoke_text(model, task_prompt("chitchat"), prompt)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("闲聊回复生成失败：%s", exc)
+        if not answer:
+            answer = (
+                "你好，我是艺愿。随时可以聊，也随时可以把你的省份、科类、文化课与统考成绩告诉我，"
+                "我帮你把志愿梯度排一版。"
+            )
+        return {
+            "answer": answer,
+            "answer_markdown": answer,
+            "messages": [AIMessage(content=answer)],
+            "phase": "chitchat_done",
+        }
+
+    # ================================================================== 3. 画像
+    def profile(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        """抽取/合并考生画像。"""
+        self._phase(config, "profile", "正在整理考生画像…")
+        query = str(state.get("query") or "")
+        user_id = str(state.get("user_id") or self.config.user_id)
+        tenant_id = str(state.get("tenant_id") or self.config.tenant_id)
+
+        merged: Dict[str, Any] = {}
+        # 1) 长期记忆里的历史画像
+        if self.config.enable_memory and self.memory is not None:
+            try:
+                stored = self.memory.get_user_profile(user_id, tenant_id=tenant_id) or {}
+                merged.update({key: value for key, value in stored.items() if value not in (None, "", [], {})})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("读取历史画像失败：%s", exc)
+        # 2) 本次请求显式传入的画像（优先级更高）
+        request_profile = state.get("request_profile") or {}
+        if isinstance(request_profile, dict):
+            merged.update({key: value for key, value in request_profile.items() if value not in (None, "")})
+
+        # 3) 交给模型从对话里再抽取一次
+        payload, _raw = self._call(
+            "profile",
+            "已有画像（JSON）：\n"
+            f"{json.dumps(merged, ensure_ascii=False)}\n\n"
+            f"用户本次输入：{query}\n\n"
+            f"对话与记忆摘要：\n{self._memory_context(state) or '（无）'}\n\n"
+            "请输出合并后的画像 JSON。",
+            temperature=0.1,
+        )
+        payload = payload or {}
+        extracted = payload.get("profile") if isinstance(payload.get("profile"), dict) else {}
+        for key, value in extracted.items():
+            if value in (None, "", [], {}):
+                continue
+            if isinstance(value, list) and isinstance(merged.get(key), list):
+                merged[key] = list(dict.fromkeys([*merged[key], *[str(v) for v in value]]))
+            else:
+                merged[key] = value
+
+        # 4) 有文化分与统考分但没有综合分时，补一个可解释的估算
+        try:
+            culture = float(merged.get("culture_score") or 0)
+            province_score = float(merged.get("province_score") or 0)
+            if culture and province_score and not merged.get("comprehensive_score"):
+                merged["comprehensive_estimate"] = estimate_comprehensive_score(culture, province_score)
+        except (TypeError, ValueError):
+            pass
+
+        missing = _clean_str_list(payload.get("missing"), 5)
+        if not missing:
+            missing = [
+                field
+                for field, key in (
+                    ("省份", "province"),
+                    ("科类", "category"),
+                    ("文化课成绩", "culture_score"),
+                )
+                if merged.get(key) in (None, "", [], {})
+            ]
+        questions = _clean_str_list(payload.get("questions"), 3)
+        if not questions:
+            questions = [f"请补充你的{field}，这样推荐会更准。" for field in missing[:3]]
+
+        if self.config.enable_memory and self.memory is not None and merged:
+            try:
+                self.memory.save_user_profile(user_id, merged, tenant_id=tenant_id, merge=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("保存考生画像失败：%s", exc)
+
+        self._emit(
+            config,
+            {"type": "profile", "profile": merged, "missing": missing, "questions": questions},
+        )
+        return {
+            "profile": merged,
+            "profile_missing": missing,
+            "follow_up_questions": questions,
+            "phase": "profile_done",
+        }
+
+    # ================================================================== 4. 规划
+    def plan(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        """生成 web / local 两路检索计划。"""
+        self._phase(config, "plan", "正在制定检索计划…")
+        query = str(state.get("query") or "")
+        profile = state.get("profile") or {}
+        payload, _raw = self._call(
+            "plan",
+            f"考生问题：{query}\n\n"
+            f"考生画像：{json.dumps(profile, ensure_ascii=False)}\n\n"
+            f"记忆摘要：\n{self._memory_context(state) or '（无）'}\n\n"
+            "请输出检索计划 JSON。",
+            temperature=0.2,
+        )
+        payload = payload or {}
+        queries: List[Dict[str, Any]] = []
+        for item in _as_list(payload.get("queries")):
+            if not isinstance(item, dict):
+                continue
+            channel = str(item.get("channel") or "").strip().lower()
+            text = str(item.get("query") or "").strip()
+            if channel not in {"web", "local"} or not text:
+                continue
+            queries.append(
+                {"channel": channel, "query": text, "reason": str(item.get("reason") or "")[:80]}
+            )
+        if not queries:
+            queries = default_search_plan(profile, query)
+        # 每路最多 3 条，总体最多 5 条
+        limited: List[Dict[str, Any]] = []
+        counters = {"web": 0, "local": 0}
+        for item in queries:
+            if len(limited) >= 5:
+                break
+            if counters[item["channel"]] >= 3:
+                continue
+            counters[item["channel"]] += 1
+            limited.append(item)
+
+        analysis = str(payload.get("analysis") or "").strip() or "按「先规则、后分数」的顺序检索。"
+        return {
+            "plan": analysis,
+            "analysis": analysis,
+            "search_plan": limited,
+            "phase": "plan_done",
+        }
+
+    # ================================================================== 5. 联网检索
+    def web_search(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        """联网检索并整成结构化证据。"""
+        self._phase(config, "web_search", "正在联网检索…")
+        iteration = int(state.get("iteration") or 0)
+        queries = self._queries_for(state, "web", iteration)
+        previous = list(state.get("web_evidence") or [])
+        trace: List[Dict[str, Any]] = list(state.get("web_search_trace") or [])
+        stats = dict(state.get("retrieval_stats") or {})
+        new_evidence: List[Dict[str, Any]] = []
+        total_hits = 0
+
+        for q_index, item in enumerate(queries, start=1):
+            text = str(item.get("query") or "")
+            records, search_stats = web_search(text, self.config)
+            total_hits += int(search_stats.get("hits") or 0)
+            trace.append({"query": text, "reason": item.get("reason", ""), **search_stats})
+            if not records:
+                continue
+            raw_records = [
+                {
+                    "source_id": f"WEB{iteration + 1}_{q_index}-{r_index}",
+                    "title": record.get("title", ""),
+                    "url": record.get("url", ""),
+                    "domain": record.get("domain", ""),
+                    "snippet": record.get("snippet", ""),
+                    "source_type": "web",
+                    "published_at": record.get("published_at", ""),
+                }
+                for r_index, record in enumerate(records, start=1)
+            ]
+            new_evidence.extend(
+                self._summarize_records(raw_records, "evidence", config, str(state.get("query") or ""))
+            )
+
+        merged = merge_unique([*previous, *new_evidence])
+        stats.update(
+            {
+                "iteration": iteration,
+                "web_queries": [str(item.get("query") or "") for item in queries],
+                "web_hits": total_hits,
+                "web_evidence": len(merged),
+            }
+        )
+        self._emit(
+            config,
+            {
+                "type": "sources",
+                "channel": "web",
+                "sources": [self._public_source(item) for item in new_evidence],
+            },
+        )
+        return {
+            "web_evidence": merged,
+            "web_search_trace": trace,
+            "retrieval_stats": stats,
+            "phase": "web_search_done",
+        }
+
+    # ================================================================== 6. 本地检索
+    def local_rag(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        """本地知识库检索并整成结构化证据。"""
+        self._phase(config, "local_rag", "正在检索本地知识库…")
+        iteration = int(state.get("iteration") or 0)
+        queries = self._queries_for(state, "local", iteration)
+        previous = list(state.get("local_evidence") or [])
+        trace: List[Dict[str, Any]] = list(state.get("local_rag_trace") or [])
+        stats = dict(state.get("retrieval_stats") or {})
+        new_evidence: List[Dict[str, Any]] = []
+        total_hits = 0
+
+        for q_index, item in enumerate(queries, start=1):
+            text = str(item.get("query") or "")
+            records, search_stats = knowledge_base_search(text, self.config, rag=self.rag)
+            total_hits += int(search_stats.get("hits") or 0)
+            trace.append({"query": text, "reason": item.get("reason", ""), **search_stats})
+            if not records:
+                continue
+            raw_records = [
+                {
+                    "source_id": f"LOC{iteration + 1}_{q_index}-{r_index}",
+                    "title": record.get("title", ""),
+                    "doc_id": record.get("doc_id", ""),
+                    "source": record.get("source", ""),
+                    "domain": "",
+                    "snippet": record.get("snippet", ""),
+                    "source_type": "local",
+                    "score": record.get("score", 0),
+                    "metadata": record.get("metadata", {}),
+                }
+                for r_index, record in enumerate(records, start=1)
+            ]
+            new_evidence.extend(
+                self._summarize_records(raw_records, "evidence", config, str(state.get("query") or ""))
+            )
+
+        merged = merge_unique([*previous, *new_evidence])
+        stats.update(
+            {
+                "iteration": iteration,
+                "local_queries": [str(item.get("query") or "") for item in queries],
+                "local_hits": total_hits,
+                "local_evidence": len(merged),
+            }
+        )
+        self._emit(
+            config,
+            {
+                "type": "sources",
+                "channel": "local",
+                "sources": [self._public_source(item) for item in new_evidence],
+            },
+        )
+        return {
+            "local_evidence": merged,
+            "local_rag_trace": trace,
+            "retrieval_stats": stats,
+            "phase": "local_rag_done",
+        }
+
+    # ================================================================== 7. 证据融合
+    def fuse(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        """融合两路证据、做冲突审计、建立来源索引。"""
+        self._phase(config, "fuse", "正在融合证据…")
+        web_evidence = list(state.get("web_evidence") or [])
+        local_evidence = list(state.get("local_evidence") or [])
+        all_evidence = merge_unique([*web_evidence, *local_evidence])
+        source_index = [self._public_source(item) for item in all_evidence]
+
+        if not all_evidence:
+            return {
+                "fusion": "两路检索均未取得可用证据。",
+                "evidence_pool": [],
+                "source_index": [],
+                "audit_flags": [{"type": "信息缺口", "detail": "联网与本地知识库均未命中，建议先灌入语料或使用更具体的关键词。"}],
+                "gaps": ["缺少可支撑建议的院校与分数证据"],
+                "phase": "fuse_done",
+            }
+
+        payload, _raw = self._call(
+            "fuse",
+            f"考生问题：{state.get('query', '')}\n"
+            f"考生画像：{json.dumps(state.get('profile') or {}, ensure_ascii=False)}\n\n"
+            f"【web 证据】\n{_format_evidence_for_prompt(web_evidence) or '（无）'}\n\n"
+            f"【local 证据】\n{_format_evidence_for_prompt(local_evidence) or '（无）'}\n\n"
+            "请输出融合与审计 JSON。",
+            temperature=0.2,
+        )
+        payload = payload or {}
+        valid_ids = {str(item["source_id"]) for item in all_evidence}
+        pool: List[Dict[str, Any]] = []
+        for item in _as_list(payload.get("evidence_pool")):
+            if not isinstance(item, dict):
+                continue
+            source_id = str(item.get("source_id") or "")
+            if source_id not in valid_ids:
+                continue
+            pool.append(
+                {
+                    "source_id": source_id,
+                    "claim": str(item.get("claim") or "")[:300],
+                    "support_level": str(item.get("support_level") or "中"),
+                    "note": str(item.get("note") or "")[:200],
+                }
+            )
+        if not pool:
+            pool = [
+                {
+                    "source_id": item["source_id"],
+                    "claim": str(item.get("summary") or (item.get("key_points") or [""])[0])[:300],
+                    "support_level": "强" if item.get("reliability") == "高" else "中",
+                    "note": f"可靠性：{item.get('reliability', '未知')}",
+                }
+                for item in all_evidence
+            ]
+
+        audit_flags: List[Dict[str, Any]] = []
+        for item in _as_list(payload.get("audit_flags")):
+            if isinstance(item, dict):
+                audit_flags.append(
+                    {"type": str(item.get("type") or "风险"), "detail": str(item.get("detail") or "")[:200]}
+                )
+        if not audit_flags:
+            low = [item["source_id"] for item in all_evidence if item.get("reliability") == "低"]
+            if low:
+                audit_flags.append(
+                    {"type": "来源可靠性", "detail": f"以下来源可靠性较低，结论需交叉验证：{'、'.join(low[:5])}"}
+                )
+            audit_flags.append(
+                {"type": "时效风险", "detail": "分数与招生计划逐年变化，请以当年官方公布为准。"}
+            )
+
+        gaps = _clean_str_list(payload.get("gaps"), 5)
+        return {
+            "fusion": str(payload.get("fusion") or "证据已融合。"),
+            "evidence_pool": merge_unique(pool),
+            "source_index": source_index,
+            "audit_flags": audit_flags,
+            "gaps": gaps,
+            "phase": "fuse_done",
+        }
+
+    # ================================================================== 8. 推荐
+    def recommend(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        """生成冲/稳/保三档志愿建议。"""
+        self._phase(config, "recommend", "正在生成志愿建议…")
+        profile = state.get("profile") or {}
+        pool = list(state.get("evidence_pool") or [])
+        iteration = int(state.get("iteration") or 0)
+        max_iterations = int(state.get("max_iterations") or self.config.max_iterations)
+
+        recommendations: Dict[str, List[Dict[str, Any]]] = {"chong": [], "wen": [], "bao": []}
+        summary = ""
+        gaps: List[str] = list(state.get("gaps") or [])
+        follow_ups: List[str] = []
+
+        if pool:
+            payload, _raw = self._call(
+                "recommend",
+                f"考生画像：{json.dumps(profile, ensure_ascii=False)}\n\n"
+                f"检索规划：{state.get('plan', '')}\n\n"
+                f"证据融合结论：{state.get('fusion', '')}\n\n"
+                f"证据池：\n{json.dumps(pool, ensure_ascii=False)}\n\n"
+                f"已知信息缺口：{json.dumps(gaps, ensure_ascii=False)}\n\n"
+                "请输出冲稳保建议 JSON。",
+                temperature=0.3,
+            )
+            payload = payload or {}
+            for key in ("chong", "wen", "bao"):
+                for item in _as_list(payload.get(key)):
+                    if not isinstance(item, dict):
+                        continue
+                    college = str(item.get("college") or "").strip()
+                    major = str(item.get("major") or "").strip()
+                    if not college and not major:
+                        continue
+                    recommendations[key].append(
+                        {
+                            "college": college or "（待定院校）",
+                            "major": major or "（待定专业）",
+                            "stage": str(item.get("stage") or "本科提前批"),
+                            "refer_score": str(item.get("refer_score") or "以官方公布为准"),
+                            "probability": str(item.get("probability") or ""),
+                            "reason": str(item.get("reason") or "")[:400],
+                            "risk": str(item.get("risk") or "")[:300],
+                        }
+                    )
+            summary = str(payload.get("summary") or "")
+            gaps = _clean_str_list(payload.get("gaps"), 5) or gaps
+            follow_ups = _clean_str_list(payload.get("follow_up_questions"), 3)
+
+        if not any(recommendations.values()):
+            summary = summary or (
+                "当前证据不足以给出具体的院校专业梯度。可以先补充：生源省份与科类、文化课与统考成绩（或位次）、"
+                "意向专业与城市，我会重新检索并给出冲稳保建议。"
+            )
+            follow_ups = follow_ups or [
+                "你的生源省份和艺术类科类是什么？",
+                "文化课总分与省级统考成绩（或位次）分别是多少？",
+                "有没有明确想学的专业或想去的城市？",
+            ]
+            gaps = gaps or ["缺少考生成绩与省份信息"]
+
+        needs_more = bool(gaps) and iteration < max_iterations and bool(pool)
+        if follow_ups:
+            self._emit(
+                config,
+                {
+                    "type": "recommendation",
+                    "recommendations": recommendations,
+                    "summary": summary,
+                    "gaps": gaps,
+                    "follow_up_questions": follow_ups,
+                },
+            )
+        else:
+            self._emit(
+                config,
+                {"type": "recommendation", "recommendations": recommendations, "summary": summary, "gaps": gaps},
+            )
+
+        return {
+            "recommendations": recommendations,
+            "recommendation_summary": summary,
+            "analysis": summary,
+            "gaps": gaps,
+            "follow_up_questions": follow_ups or list(state.get("follow_up_questions") or []),
+            "needs_more": needs_more,
+            "phase": "recommend_done",
+        }
+
+    # ================================================================== 9. 反思补搜
+    def reflect(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        """根据信息缺口生成补充检索计划，并把迭代计数 +1。"""
+        self._phase(config, "reflect", "正在补充检索…")
+        gaps = list(state.get("gaps") or [])
+        executed = [
+            str(item.get("query"))
+            for item in [*(state.get("search_plan") or []), *(state.get("supplementary_queries") or [])]
+        ]
+        payload, _raw = self._call(
+            "reflect",
+            f"信息缺口：{json.dumps(gaps, ensure_ascii=False)}\n"
+            f"已执行过的检索词：{json.dumps(executed, ensure_ascii=False)}\n"
+            f"考生画像：{json.dumps(state.get('profile') or {}, ensure_ascii=False)}\n\n"
+            "请输出补充检索计划 JSON。",
+            temperature=0.2,
+        )
+        payload = payload or {}
+        queries: List[Dict[str, Any]] = []
+        for item in _as_list(payload.get("queries")):
+            if not isinstance(item, dict):
+                continue
+            channel = str(item.get("channel") or "web").lower()
+            text = str(item.get("query") or "").strip()
+            if channel not in {"web", "local"} or not text or text in executed:
+                continue
+            queries.append({"channel": channel, "query": text, "reason": str(item.get("reason") or "")[:80]})
+        if not queries:
+            profile = state.get("profile") or {}
+            queries = [
+                item
+                for item in default_search_plan(profile, str(state.get("query") or ""))
+                if str(item.get("query")) not in executed
+            ][:2]
+        return {
+            "supplementary_queries": queries,
+            "iteration": int(state.get("iteration") or 0) + 1,
+            "needs_more": False,
+            "phase": "reflect_done",
+        }
+
+    # ================================================================== 10. 撰写
+    def finalize(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        """生成给考生看的最终 Markdown，并做引用校验与参考资料收尾。"""
+        self._phase(config, "finalize", "正在撰写填报建议…")
+        profile = state.get("profile") or {}
+        pool = list(state.get("evidence_pool") or [])
+        source_index = list(state.get("source_index") or [])
+        recommendations = state.get("recommendations") or {}
+        summary = str(state.get("recommendation_summary") or "")
+        valid_ids = [str(item.get("source_id")) for item in source_index]
+
+        answer = ""
+        if pool or any(recommendations.values()):
+            payload, raw = self._call(
+                "finalize",
+                f"考生问题：{state.get('query', '')}\n\n"
+                f"考生画像：{json.dumps(profile, ensure_ascii=False)}\n\n"
+                f"总体策略：{summary}\n\n"
+                f"冲稳保建议：{json.dumps(recommendations, ensure_ascii=False)}\n\n"
+                f"证据池：\n{json.dumps(pool, ensure_ascii=False)}\n\n"
+                f"审计提示：{json.dumps(state.get('audit_flags') or [], ensure_ascii=False)}\n\n"
+                f"合法引用 ID（只能使用这些）：{json.dumps(valid_ids, ensure_ascii=False)}\n\n"
+                "请直接输出 Markdown 正文。",
+                temperature=0.4,
+            )
+            answer = raw.strip()
+            if answer.startswith("```"):
+                answer = re.sub(r"^```[a-zA-Z]*\s*", "", answer)
+                answer = re.sub(r"\s*```$", "", answer).strip()
+        if not answer:
+            answer = self._fallback_answer(state)
+
+        answer = self._fix_citations(answer, set(valid_ids))
+        answer = self._ensure_reference_section(answer, source_index)
+
+        return {
+            "answer": answer,
+            "answer_markdown": answer,
+            "draft": answer,
+            "messages": [AIMessage(content=answer)],
+            "phase": "finalize_done",
+        }
+
+    # ------------------------------------------------------------------ 内部实现
+    def _queries_for(self, state: VolunteerState, channel: str, iteration: int) -> List[Dict[str, Any]]:
+        """取该通道要执行的检索词：迭代时用补充计划，首轮用主计划。"""
+        if iteration > 0:
+            supplementary = [
+                item for item in (state.get("supplementary_queries") or []) if item.get("channel") == channel
+            ]
+            if supplementary:
+                return supplementary[:3]
+        plan = [item for item in (state.get("search_plan") or []) if item.get("channel") == channel]
+        if plan:
+            return plan[:3]
+        fallback = [
+            item
+            for item in default_search_plan(state.get("profile") or {}, str(state.get("query") or ""))
+            if item.get("channel") == channel
+        ]
+        return fallback[:3]
+
+    def _summarize_records(
+        self,
+        raw_records: Sequence[Dict[str, Any]],
+        task: str,
+        config: Optional[RunnableConfig],
+        query: str = "",
+    ) -> List[Dict[str, Any]]:
+        """把原始检索结果交给模型整成结构化证据；模型不可用时直接由原始结果构造。"""
+        if not raw_records:
+            return []
+        payload, _raw = self._call(
+            task,
+            f"原始检索结果：\n{_format_records_for_prompt(raw_records)}\n\n"
+            f"考生问题：{query}\n\n"
+            "请输出结构化证据 JSON。",
+            temperature=0.2,
+        )
+        by_id = {str(record["source_id"]): record for record in raw_records}
+        evidence: List[Dict[str, Any]] = []
+        for item in _as_list((payload or {}).get("evidence")):
+            if not isinstance(item, dict):
+                continue
+            source_id = str(item.get("source_id") or "")
+            record = by_id.get(source_id)
+            if record is None:
+                continue
+            try:
+                relevance = float(item.get("relevance", 0.6))
+            except (TypeError, ValueError):
+                relevance = 0.6
+            evidence.append(
+                {
+                    **record,
+                    "key_points": _clean_str_list(item.get("key_points"), 4),
+                    "reliability": str(item.get("reliability") or _reliability_of(record.get("domain", ""), record["source_type"])),
+                    "relevance": max(0.0, min(1.0, relevance)),
+                    "summary": str(item.get("summary") or "")[:300],
+                }
+            )
+        if not evidence:
+            evidence = [
+                {
+                    **record,
+                    "key_points": [str(record.get("snippet") or "")[:80]] if record.get("snippet") else [],
+                    "reliability": _reliability_of(record.get("domain", ""), record["source_type"]),
+                    "relevance": 0.6,
+                    "summary": str(record.get("title") or "")[:120],
+                }
+                for record in raw_records
+            ]
+        return evidence
+
+    @staticmethod
+    def _public_source(item: Dict[str, Any]) -> Dict[str, Any]:
+        """给前端/接口用的来源信息（不含内部字段）。"""
+        return {
+            "source_id": item.get("source_id", ""),
+            "title": item.get("title", ""),
+            "url": item.get("url", ""),
+            "domain": item.get("domain", "") or item.get("doc_id", ""),
+            "source_type": item.get("source_type", ""),
+            "snippet": str(item.get("snippet") or "")[:300],
+            "reliability": item.get("reliability", ""),
+        }
+
+    @staticmethod
+    def _fix_citations(answer: str, valid_ids: set[str]) -> str:
+        """删除非法引用 ID（模型偶尔会编造），保留合法引用。"""
+
+        def _replace(match: re.Match[str]) -> str:
+            return match.group(0) if match.group(1) in valid_ids else ""
+
+        return _CITATION_RE.sub(_replace, answer)
+
+    @staticmethod
+    def _ensure_reference_section(answer: str, source_index: Sequence[Dict[str, Any]]) -> str:
+        """按正文引用顺序追加「参考资料」小节。"""
+        if not source_index:
+            return answer
+        by_id = {str(item.get("source_id")): item for item in source_index}
+        cited: List[str] = []
+        for match in _CITATION_RE.finditer(answer):
+            source_id = match.group(1)
+            if source_id in by_id and source_id not in cited:
+                cited.append(source_id)
+        target_ids = cited or [str(item.get("source_id")) for item in source_index][:8]
+        if not target_ids:
+            return answer
+        lines = ["", "## 参考资料", ""]
+        for index, source_id in enumerate(target_ids, start=1):
+            item = by_id.get(source_id)
+            if not item:
+                continue
+            location = item.get("url") or item.get("domain") or ""
+            title = item.get("title") or source_id
+            kind = "联网" if item.get("source_type") == "web" else "本地知识库"
+            lines.append(f"{index}. [{source_id}] {title}（{kind}{'｜' + location if location else ''}）")
+        if len(lines) <= 3:
+            return answer
+        if "## 参考资料" in answer:
+            return answer
+        return answer.rstrip() + "\n" + "\n".join(lines)
+
+    def _fallback_answer(self, state: VolunteerState) -> str:
+        """模型不可用时的兜底答复：仍然给出结构化结果与合规提示。"""
+        profile = state.get("profile") or {}
+        recommendations = state.get("recommendations") or {}
+        summary = str(state.get("recommendation_summary") or "")
+        sections: List[str] = ["## 结论", "", summary or "已根据现有信息给出初步判断。", ""]
+        labels = {"chong": "冲", "wen": "稳", "bao": "保"}
+        for key in ("chong", "wen", "bao"):
+            items = recommendations.get(key) or []
+            if not items:
+                continue
+            sections.append(f"## {labels[key]}（{len(items)} 条）")
+            sections.append("")
+            for item in items:
+                sections.append(
+                    f"### {item.get('college')} · {item.get('major')}\n"
+                    f"- 批次：{item.get('stage')}\n"
+                    f"- 参考：{item.get('refer_score')}\n"
+                    f"- 概率：{item.get('probability')}\n"
+                    f"- 理由：{item.get('reason')}\n"
+                    f"- 风险：{item.get('risk')}\n"
+                )
+        questions = list(state.get("follow_up_questions") or [])
+        if questions:
+            sections.append("## 还需要你补充")
+            sections.append("")
+            sections.extend(f"- {question}" for question in questions)
+        sections.extend(
+            [
+                "## 数据与合规提示",
+                "",
+                "以上分数与位次为参考信息，请以省级招生考试机构与院校招生章程公布的当年数据为准；"
+                "本建议基于公开规则与检索证据生成，不构成录取承诺。",
+            ]
+        )
+        if profile:
+            sections.insert(2, f"考生画像：{json.dumps(profile, ensure_ascii=False)}\n")
+        return "\n".join(sections).strip()
+
+__all__ = ["VolunteerNodes", "NODE_LABELS", "NODE_ORDER", "extract_json", "rule_intent"]

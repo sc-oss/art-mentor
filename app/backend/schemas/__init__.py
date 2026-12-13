@@ -1,0 +1,43 @@
+"""Pydantic 模型的集中导出（路由统一从这里 import）。"""
+
+from .chat import (
+    ChatRequest,
+    ChatResponse,
+    HealthResponse,
+    HistoryMessage,
+    HistoryResponse,
+    IngestRequest,
+    IngestResponse,
+    KnowledgeSearchResponse,
+    KnowledgeSearchResult,
+    KnowledgeStatsResponse,
+    MetaOptionsResponse,
+    ProfilePayload,
+    ProfileResponse,
+    RecommendationItem,
+    Recommendations,
+    ResetRequest,
+    ResetResponse,
+    SourceItem,
+)
+
+__all__ = [
+    "ChatRequest",
+    "ChatResponse",
+    "HealthResponse",
+    "HistoryMessage",
+    "HistoryResponse",
+    "IngestRequest",
+    "IngestResponse",
+    "KnowledgeSearchResponse",
+    "KnowledgeSearchResult",
+    "KnowledgeStatsResponse",
+    "MetaOptionsResponse",
+    "ProfilePayload",
+    "ProfileResponse",
+    "RecommendationItem",
+    "Recommendations",
+    "ResetRequest",
+    "ResetResponse",
+    "SourceItem",
+]

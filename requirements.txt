@@ -1,0 +1,37 @@
+# art-mentor backend dependencies.
+# Pinned to the LangGraph 1.x / LangChain 1.x API surface this project is written against.
+# Install: .venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# --- Web framework ---
+fastapi==0.123.0
+uvicorn[standard]==0.35.0
+sse-starlette==2.2.1
+python-multipart==0.0.20
+
+# --- LangGraph orchestration ---
+langgraph==1.0.3
+langgraph-checkpoint==3.0.1
+langgraph-checkpoint-postgres==3.0.5
+langgraph-checkpoint-redis==0.3.6
+langgraph-prebuilt==1.0.4
+
+# --- LangChain / LLM ---
+langchain==1.0.7
+langchain-core==1.0.5
+langchain-community==0.4.1
+langchain-text-splitters==1.0.0
+langchain-milvus==0.3.3
+dashscope==1.25.1
+
+# --- Storage backends (Milvus vector DB / PostgreSQL / Redis) ---
+pymilvus==2.6.4
+psycopg[binary,pool]==3.3.3
+redis==7.3.0
+
+# --- Basics ---
+pydantic==2.12.4
+pydantic-settings==2.12.0
+python-dotenv==1.1.0
+httpx==0.28.1
+requests==2.32.5
+numpy==2.2.6

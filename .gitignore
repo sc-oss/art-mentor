@@ -1,0 +1,43 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- 本地临时与运行时数据 ---
+.tmp/
+.tmp2/
+.npm-cache/
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+data/rag_local/
+logs/
+*.log
+
+# 离线采集的第三方数据（湖南官方公告转载、新闻图片等，约 14MB）
+# 整目录不纳入版本库：版权归属不明、体积大，且可随时用
+# scripts/download_hunan_sources.py 重新抓取（该脚本会重建 manifest.json）。
+data/sources/
+
+# --- 前端 ---
+front/node_modules/
+front/dist/
+front/.vite/
+front/*.local
+front/tsconfig.app.tsbuildinfo
+
+# --- 环境与编辑器 ---
+.env
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# 网络受限时的 API 上传兜底脚本（含一次性用途，不入库）
+scripts/gh_upload_api.py

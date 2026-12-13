@@ -1,0 +1,29 @@
+[project]
+name = "art-mentor"
+version = "0.1.0"
+description = "艺术生志愿填报 Agent 系统（LangGraph + FastAPI + Vue3）"
+requires-python = ">=3.10"
+dependencies = [
+  "fastapi",
+  "uvicorn[standard]",
+  "sse-starlette",
+  "langgraph",
+  "langgraph-checkpoint-postgres",
+  "langgraph-checkpoint-redis",
+  "langchain",
+  "langchain-core",
+  "langchain-community",
+  "langchain-milvus",
+  "dashscope",
+  "pymilvus",
+  "psycopg[binary,pool]",
+  "redis",
+  "python-dotenv",
+  "pydantic-settings",
+  "httpx",
+  "numpy",
+]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
