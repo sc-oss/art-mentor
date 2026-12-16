@@ -812,6 +812,9 @@ class VolunteerNodes:
         combined = profile.get("comprehensive_score")
         if not combined:
             est = profile.get("comprehensive_estimate") or {}
+            # ★ 拒绝使用 deprecated 的通用估算（百分制），它的量纲与投档线不一致
+            if est.get("deprecated") or est.get("warning"):
+                return None
             combined = est.get("comprehensive_score")
         if not combined:
             return None

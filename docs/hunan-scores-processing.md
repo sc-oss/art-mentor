@@ -121,7 +121,32 @@ ORDER BY score DESC;
 
 ---
 
-## 7. 依赖
+## 7. 综合分公式模块（`app/agent/scoring.py`）
+
+省份官方的综合分公式已从 `tools.py` 拆到独立模块 `app/agent/scoring.py`，**新增省份只需加一条记录**：
+
+```python
+"XX": {
+    "default": {"culture": 0.30, "province": 0.70,
+                 "label": "综合成绩 = 文化成绩×30% + 专业统考成绩×70%"},
+    "播音与主持类": {"culture": 1.0, "province": 1.0,
+                    "label": "综合成绩 = 文化成绩 + 专业统考成绩"},
+    "decimals": 1,
+    "note": "XX 2026：...",
+},
+```
+
+- `supported_provinces()` 可查当前已配置的省份
+- `compute_province_score(...)` 计算；未配置该省时返回 `None`
+- `estimate_comprehensive_score(..., province="湖南")` 仍可用（内部调用官方公式）
+
+**通用分支已标记 deprecated**：传给 `estimate_comprehensive_score` 的 `province` 若未配置公式，
+会退回到百分制的通用估算，返回结果带 `deprecated=True` + `warning`；
+`_structured_recommend` 会**拒绝使用 deprecated 结果**查投档线（量纲不一致）。
+
+---
+
+## 8. 依赖
 
 处理 xlsx 需要 `openpyxl`（已加入 requirements 的建议项；项目 venv 已安装）。
 

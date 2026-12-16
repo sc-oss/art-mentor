@@ -165,10 +165,14 @@ def knowledge_base_search(
 # --------------------------------------------------------------------------- #
 # 综合分折算（艺考核心计算口径）
 # --------------------------------------------------------------------------- #
-# --------------------------------------------------------------------------- #
-# 综合分折算（艺考核心计算口径）
-# --------------------------------------------------------------------------- #
-# 常见省份/类型的综合分公式（演示口径，真实以各省当年文件为准）
+# 注意：省份官方公式已拆到 `scoring.py`（PROVINCE_FORMULAS），新增省份只需在那里加一行。
+# 这里保留「通用估算」兜底——仅用于未配置官方公式的省份，**结果量纲是百分制**，
+# 不能拿去和 750 制/原始分的投档线比较（见函数内 deprecated 警告）。
+
+from .scoring import PROVINCE_FORMULAS  # noqa: E402,F401  向后兼容重导出（名义定义在 scoring.py）
+from .scoring import compute_province_score as _compute_province_score  # noqa: E402
+
+# 通用估算规则（演示口径，真实以各省当年文件为准；已被官方公式取代，见 deprecated 警告）
 COMPREHENSIVE_RULES: Dict[str, Dict[str, Any]] = {
     "culture_dominant": {"label": "文化课为主（文化 50% + 专业 50% → 折算为百分制）", "culture": 0.5, "province": 0.5},
     "province_60_40": {"label": "专业 60% + 文化 40%", "culture": 0.4, "province": 0.6},
@@ -176,19 +180,10 @@ COMPREHENSIVE_RULES: Dict[str, Dict[str, Any]] = {
     "culture_plus_province": {"label": "文化分 + 专业分直接相加（等权）", "culture": 1.0, "province": 1.0},
 }
 
-#: 各省官方综合分公式（已核实的省份）。
-#: 湖南（2026 艺术类招生实施办法 第 23 条）：
-#   音乐/舞蹈/表(导)演/美术与设计/书法/戏曲(专科)：综合成绩 = 文化×30% + 专业统考×70%
-#   播音与主持类：综合成绩 = 文化成绩 + 专业统考成绩
-#: 注意：湖南的专业统考成绩用**原始分**（满分 300），不做 750 折算。
-PROVINCE_FORMULAS: Dict[str, Dict[str, Any]] = {
-    "湖南": {
-        "default": {"culture": 0.30, "province": 0.70, "label": "综合成绩 = 文化成绩×30% + 专业统考成绩×70%"},
-        "播音与主持类": {"culture": 1.0, "province": 1.0, "label": "综合成绩 = 文化成绩 + 专业统考成绩"},
-        "decimals": 1,
-        "note": "湖南 2026：专业统考成绩为原始分（满分300），不做750折算",
-    },
-}
+DEPRECATED_DISCLAIMER = (
+    "⚠️ deprecated：此结果来自通用估算（百分制），量纲与各省官方投档线（如湖南 750 制/原始分）不一致，"
+    "不可直接用于分数段对比或冲稳保计算；请使用已配置官方公式的省份（如湖南）或先补充该省公式。"
+)
 
 
 def estimate_comprehensive_score(
@@ -204,28 +199,20 @@ def estimate_comprehensive_score(
     """按给定口径估算综合分。
 
     两种模式：
-      * 传 `province`：用该省官方公式（如湖南 = 文化×30% + 专业×70%，原始分，保留 1 位小数）；
-      * 不传 `province`：用通用估算规则（百分制）。
-    所有返回值都带上 `formula` 与 `disclaimer`，提示以官方文件为准。
+      * 传 `province` 且该省已配置官方公式：用该省官方公式（如湖南 = 文化×30% + 专业×70%，
+        原始分，保留 1 位小数）；
+      * 否则：**deprecated** 的通用估算（百分制）——返回结果带 `deprecated=True`
+        与 `warning`，调用方不应拿它去比投档线。
     """
-    if province and province in PROVINCE_FORMULAS:
-        spec = PROVINCE_FORMULAS[province]
-        cat_rule = spec.get(category or "") or spec["default"]
-        score = culture_score * cat_rule["culture"] + province_score * cat_rule["province"]
-        decimals = int(spec.get("decimals", 1))
-        return {
-            "rule": f"province:{province}:{category or 'default'}",
-            "label": cat_rule["label"],
-            "formula": cat_rule["label"],
-            "comprehensive_score": round(score, decimals),
-            "culture_score": culture_score,
-            "province_score": province_score,
-            "province": province,
-            "category": category,
-            "decimals": decimals,
-            "note": spec.get("note", ""),
-            "disclaimer": "按生源省当年艺术类招生工作实施办法计算；具体以官方文件为准。",
-        }
+    official = _compute_province_score(
+        culture_score, province_score, province=province or "", category=category
+    )
+    if official is not None:
+        return official
+
+    if province:
+        logger.warning("省份 %s 尚未配置官方综合分公式，退回 deprecated 通用估算（百分制）", province)
+
     spec = COMPREHENSIVE_RULES.get(rule) or COMPREHENSIVE_RULES["culture_dominant"]
     culture_ratio = culture_score / culture_full if culture_full else 0.0
     province_ratio = province_score / province_full if province_full else 0.0
@@ -242,6 +229,8 @@ def estimate_comprehensive_score(
         "comprehensive_score": round(score, 2),
         "culture_score": culture_score,
         "province_score": province_score,
+        "deprecated": True,
+        "warning": DEPRECATED_DISCLAIMER,
         "disclaimer": "折算口径为通用估算，具体公式请以生源省当年艺术类招生工作实施办法为准。",
     }
 
@@ -290,6 +279,8 @@ __all__ = [
     "estimate_comprehensive_score",
     "default_search_plan",
     "COMPREHENSIVE_RULES",
+    "PROVINCE_FORMULAS",
+    "DEPRECATED_DISCLAIMER",
     "BOCHA_SEARCH_URL",
     "get_rag_system",
 ]
