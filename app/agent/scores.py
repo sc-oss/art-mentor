@@ -31,10 +31,15 @@ logger = logging.getLogger("art_mentor.scores")
 
 #: 默认分差窗口（综合分 ± 分）—— 检索候选的范围（粗筛）
 DEFAULT_TOLERANCE = 40.0
-#: 「稳」档带宽系数：band = max(2.0, 类别标准差 σ × 此系数)
-#: 用 σ 而非固定分数：密集类别（美术 σ≈23）用窄带，稀疏类别（播音 σ≈50）用宽带，
-#: 从而让「稳」档在不同类别下覆盖相近的「位次比例」，而不是相近的「分数差」。
+#: 「稳」档下界系数：投档线低于我 σ×0.4 以上 → 保
 WEN_BAND_SIGMA_RATIO = 0.4
+#: 「冲」档阈值系数：投档线高于我 σ×0.3 以上才算「冲」；
+#: 比这更接近我的（0 ~ σ×0.3）仍算「稳」——避免「只高 0.2 分」被误判成冲。
+CHONG_SIGMA_RATIO = 0.3
+#: 每档返回条数（冲 / 稳 / 保）
+DEFAULT_CHONG_LIMIT = 5
+DEFAULT_WEN_LIMIT = 10
+DEFAULT_BAO_LIMIT = 5
 
 
 def _connect(db_path: Path) -> Optional[sqlite3.Connection]:
@@ -153,26 +158,44 @@ def query_admission_scores(
     province: Optional[str] = None,
     tolerance: float = DEFAULT_TOLERANCE,
     include_reference: bool = False,
-    limit: int = 200,
+    chong_limit: int = DEFAULT_CHONG_LIMIT,
+    wen_limit: int = DEFAULT_WEN_LIMIT,
+    bao_limit: int = DEFAULT_BAO_LIMIT,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """按综合分查询可达的院校专业组。
+    """按综合分查询可达的院校专业组，冲/稳/保三档各返回固定条数。
 
-    `province` 为空时表示不限省份（多省数据下扫描全部）；
-    返回的三档都带 `year` / `province` 字段，调用方可自行按年/省归并。
+    分档规则（不对称 + σ 动态带宽）：
+      * 冲：投档线 > 我 + σ×0.3（明显高于我，需要够一够）
+      * 稳：我 - σ×0.4 ≤ 投档线 ≤ 我 + σ×0.3（与我接近）
+      * 保：投档线 < 我 - σ×0.4（明显低于我，兜底）
+
+    每档独立查询、独立排序、独立限制条数：
+      * 冲档按投档线升序（最接近我的冲校在前）
+      * 稳档按「离我分数最近」排序
+      * 保档按投档线降序（最接近我的保校在前）
 
     返回结构：
-      {"ok": bool, "primary_year": int, "filters": {...},
-       "buckets": {"chong": [...], "wen": [...], "bao": [...]},
-       "total": n, "truncated": bool, "error": ""}
+      {"ok", "primary_year", "filters", "buckets": {"chong","wen","bao"},
+       "counts": {"chong","wen","bao"}, "total", "sigma", "band", "chong_band", "error"}
     """
     path = db_path or _default_db_path()
     conn = _connect(path)
     if conn is None:
-        return {"ok": False, "error": "投档线数据库不存在或无法打开", "buckets": {}, "total": 0}
+        return {"ok": False, "error": "投档线数据库不存在或无法打开",
+                "buckets": {}, "counts": {}, "total": 0}
 
     try:
         primary_year = _query_primary_year(conn)
+        sigma = _category_stdev(conn, category=category, batch=batch, province=province)
+        if sigma:
+            band = max(2.0, sigma * WEN_BAND_SIGMA_RATIO)       # 稳下界
+            chong_band = max(2.0, sigma * CHONG_SIGMA_RATIO)    # 冲阈值（稳上界）
+        else:
+            band = max(2.0, tolerance * 0.2)
+            chong_band = max(2.0, tolerance * 0.15)
+
+        # 公共过滤条件（年份隔离 + 省份/类别/批次）
         where = ["score IS NOT NULL"]
         params: List[Any] = []
         if province:
@@ -186,32 +209,26 @@ def query_admission_scores(
         if batch:
             where.append("batch = ?")
             params.append(batch)
-        lo, hi = score - tolerance, score + tolerance
-        where.append("score BETWEEN ? AND ?")
-        params.extend([lo, hi])
-
-        sql = (
+        base = " AND ".join(where)
+        sel = (
             "SELECT year, batch, category, province, school, group_no, group_name, score, "
-            "is_primary, is_reference "
-            f"FROM admission_scores WHERE {' AND '.join(where)} "
-            "ORDER BY ABS(score - ?) ASC, score DESC LIMIT ?"
+            "is_primary, is_reference FROM admission_scores WHERE "
         )
-        params.extend([score, limit])
-        rows = conn.execute(sql, params).fetchall()
 
-        chong, wen, bao = [], [], []
-        sigma = _category_stdev(conn, category=category, batch=batch, province=province)
-        # 「稳」带 = 我下方 σ×0.4 的范围；σ 拿不到时退回窗口比例兜底
-        band = max(2.0, sigma * WEN_BAND_SIGMA_RATIO) if sigma else max(2.0, tolerance * 0.2)
-        for r in rows:
-            d = _row_to_dict(r)
-            diff = float(r["score"]) - score  # 正 = 投档线高于我
-            if diff > 0:
-                chong.append(d)       # 线比我高（哪怕高 1 分）→ 冲
-            elif diff >= -band:
-                wen.append(d)         # 线略低于我（band 内）→ 稳
-            else:
-                bao.append(d)         # 线远低于我 → 保
+        def query_bucket(extra: str, extra_params: List[Any], order: str, limit: int) -> List[Dict[str, Any]]:
+            sql = f"{sel}{base} AND {extra} ORDER BY {order} LIMIT ?"
+            rows = conn.execute(sql, [*params, *extra_params, max(0, int(limit))]).fetchall()
+            return [_row_to_dict(r) for r in rows]
+
+        # 冲：投档线明显高于我，按升序（最接近我的冲校在前）
+        chong = query_bucket("score > ?", [score + chong_band], "score ASC", chong_limit)
+        # 稳：与我接近，按离我最近排序（分数是 float，内联进 ORDER BY 无注入风险）
+        wen = query_bucket(
+            "score >= ? AND score <= ?", [score - band, score + chong_band],
+            f"ABS(score - {score:g}) ASC, score DESC", wen_limit,
+        )
+        # 保：投档线明显低于我，按降序（最接近我的保校在前）
+        bao = query_bucket("score < ?", [score - band], "score DESC", bao_limit)
 
         return {
             "ok": True,
@@ -219,12 +236,14 @@ def query_admission_scores(
             "filters": {
                 "category": category, "batch": batch, "province": province,
                 "tolerance": tolerance, "include_reference": include_reference,
+                "chong_limit": chong_limit, "wen_limit": wen_limit, "bao_limit": bao_limit,
             },
             "buckets": {"chong": chong, "wen": wen, "bao": bao},
-            "total": len(rows),
-            "truncated": len(rows) >= limit,
+            "counts": {"chong": len(chong), "wen": len(wen), "bao": len(bao)},
+            "total": len(chong) + len(wen) + len(bao),
             "sigma": round(sigma, 2) if sigma else None,
             "band": round(band, 2),
+            "chong_band": round(chong_band, 2),
             "error": "",
         }
     finally:
@@ -407,4 +426,8 @@ __all__ = [
     "get_primary_year",
     "DEFAULT_TOLERANCE",
     "WEN_BAND_SIGMA_RATIO",
+    "CHONG_SIGMA_RATIO",
+    "DEFAULT_CHONG_LIMIT",
+    "DEFAULT_WEN_LIMIT",
+    "DEFAULT_BAO_LIMIT",
 ]

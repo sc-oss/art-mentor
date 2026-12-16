@@ -862,7 +862,7 @@ class VolunteerNodes:
             batch="本科提前批",      # ★ 锁定批次：否则本科提前批与高职专科批的投档线会混在一起分档
             tolerance=40.0,
             include_reference=False,  # ★ 主年 only（来自数据标记，不写死年份）
-            limit=200,
+            chong_limit=5, wen_limit=10, bao_limit=5,  # ★ 冲5/稳10/保5，避免几十条堆砌
             db_path=db,
         )
         if not result.get("ok"):
@@ -873,6 +873,11 @@ class VolunteerNodes:
         for key in ("chong", "wen", "bao"):
             for item in result["buckets"].get(key) or []:
                 year = item.get("year", primary_year)
+                diff = float(item.get("score", 0)) - my_score
+                if abs(diff) < 1.0:
+                    diff_text = "与你分数基本持平"
+                else:
+                    diff_text = f"与你相差 {diff:+.1f} 分"
                 recs[key].append(
                     {
                         "college": item.get("school", ""),
@@ -880,8 +885,7 @@ class VolunteerNodes:
                         "stage": item.get("batch", "本科提前批"),
                         "refer_score": f"{item.get('score')}（{year} 投档线，专业组 {item.get('group_no')}）",
                         "probability": "",
-                        "reason": f"{year} 年 {item.get('category')} 投档线 {item.get('score')}，"
-                                  f"与你 {my_score:.1f} 分相差 {item.get('score') - my_score:+.1f} 分",
+                        "reason": f"{year} 年 {item.get('category')} 投档线 {item.get('score')}，{diff_text}",
                         "risk": "投档线为投档最低分，非录取最低分；专业组内具体专业需另查",
                     }
                 )
@@ -897,7 +901,8 @@ class VolunteerNodes:
             "recommendations": recs,
             "summary": (
                 f"基于 {primary_year} 年投档线（仅主年，参考年未混入）按综合分 {my_score:.1f} 分分档；"
-                f"{scope} 共 {result['total']} 个候选院校专业组。{eligibility_note}"
+                f"{scope} 给出 冲{len(recs['chong'])}/稳{len(recs['wen'])}/保{len(recs['bao'])} "
+                f"共 {result['total']} 个院校专业组。{eligibility_note}"
             ),
             "gaps": [],
             "source": "structured",
