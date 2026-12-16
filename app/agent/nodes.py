@@ -829,6 +829,32 @@ class VolunteerNodes:
             return None  # 没有科类无法筛选
 
         db = self.config.scores_db_file if hasattr(self.config, "scores_db_file") else None
+
+        # ★ 先做资格判断：文化/专业两条控制线都过才有资格填报本科提前批平行组
+        culture_score = profile.get("culture_score")
+        province_score = profile.get("province_score")
+        eligibility = None
+        if culture_score is not None and province_score is not None:
+            try:
+                from .scores import check_eligibility
+
+                eligibility = check_eligibility(
+                    float(culture_score), float(province_score),
+                    category=category, db_path=db,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("资格判断失败（不影响后续推荐）：%s", exc)
+        # 没过线 → 给出明确提示，不做冲稳保推荐
+        if eligibility and eligibility.get("ok") and eligibility.get("eligible") is False:
+            note = eligibility.get("message", "")
+            return {
+                "recommendations": {"chong": [], "wen": [], "bao": []},
+                "summary": f"{note}。未过控制线，没有资格填报该批次，无法给出冲稳保推荐。",
+                "gaps": ["未过录取控制分数线"],
+                "source": "structured",
+                "eligibility": eligibility,
+            }
+
         result = query_admission_scores(
             my_score,
             category=category,
@@ -861,14 +887,20 @@ class VolunteerNodes:
         if not any(recs.values()):
             return None
         scope = f"{province}{category}" if province else f"（全国）{category}"
+        eligibility_note = ""
+        if eligibility and eligibility.get("ok"):
+            eligibility_note = (
+                f"（控制线：文化 {eligibility['culture_line']} / 专业 {eligibility['major_line']}，已过线）"
+            )
         return {
             "recommendations": recs,
             "summary": (
                 f"基于 {primary_year} 年投档线（仅主年，参考年未混入）按综合分 {my_score:.1f} 分分档；"
-                f"{scope} 共 {result['total']} 个候选院校专业组。"
+                f"{scope} 共 {result['total']} 个候选院校专业组。{eligibility_note}"
             ),
             "gaps": [],
             "source": "structured",
+            "eligibility": eligibility or {},
         }
 
     # ================================================================== 9. 反思补搜

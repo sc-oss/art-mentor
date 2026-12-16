@@ -225,6 +225,127 @@ def get_score_stats(
         conn.close()
 
 
+def get_control_lines(
+    *, year: Optional[int] = None, batch: Optional[str] = None,
+    category: Optional[str] = None, db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """查询录取控制分数线（score_lines 表）。
+
+    控制线 = 全省统一的**资格线**（文化、专业两条），与投档线（院校专业组投档最低分）不同。
+    本科线只适用于本科提前批**平行组**（统考类）；非平行组（校考）由院校自定。
+    """
+    p = db_path or _default_db_path()
+    conn = _connect(p)
+    if conn is None:
+        return {"ok": False, "error": "投档线数据库不存在或无法打开", "items": []}
+    try:
+        where, params = [], []
+        if year is not None:
+            where.append("year = ?")
+            params.append(year)
+        if batch:
+            where.append("batch = ?")
+            params.append(batch)
+        if category:
+            where.append("category = ?")
+            params.append(category)
+        clause = f"WHERE {' AND '.join(where)}" if where else ""
+        try:
+            rows = conn.execute(
+                f"SELECT year, batch, category, culture_line, major_line, note, source "
+                f"FROM score_lines {clause} ORDER BY year, batch, category",
+                params,
+            ).fetchall()
+        except sqlite3.Error as exc:
+            return {"ok": False, "error": f"score_lines 表不存在或查询失败：{exc}", "items": []}
+        return {"ok": True, "items": [dict(r) for r in rows]}
+    finally:
+        conn.close()
+
+
+def check_eligibility(
+    culture: float, major: float, *,
+    year: Optional[int] = None, category: Optional[str] = None,
+    batch: str = "本科提前批", db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """资格判断：文化、专业两条控制线都过，才有资格填报该批次。
+
+    类别未精确命中时按大类回退（如「音乐表演类（器乐）」→「音乐类」）。
+    """
+    p = db_path or _default_db_path()
+    conn = _connect(p)
+    if conn is None:
+        return {"ok": False, "error": "投档线数据库不存在或无法打开"}
+    try:
+        if year is None:
+            year = _query_primary_year(conn)
+        if year is None:
+            return {"ok": False, "error": "无法确定主年"}
+        row = None
+        candidates: List[str] = []
+        if category:
+            candidates.append(category)
+            # 类别可能是投档线里的细分名，回退到大类控制线
+            # 注意：「音乐表演类（器乐）」不含字面串「音乐类」，要按关键字匹配
+            if "音乐" in category:
+                candidates.append("音乐类")
+            if "舞蹈" in category:
+                candidates.append("舞蹈类")
+            if "美术" in category:
+                candidates.append("美术与设计类")
+            if "书法" in category:
+                candidates.append("书法类")
+            if "播音" in category:
+                candidates.append("播音与主持类")
+            if "表演" in category or "导演" in category:
+                # 表演类控制线按三个方向分开：服装表演 / 戏剧表演 / 戏剧影视导演
+                if "服装" in category:
+                    candidates.append("表演类（服装表演）")
+                if "导演" in category:
+                    candidates.append("表演类（戏剧影视导演）")
+                if "戏剧" in category and "导演" not in category:
+                    candidates.append("表演类（戏剧表演）")
+                candidates.extend(["表演类（戏剧表演）", "表演类（服装表演）", "表演类（戏剧影视导演）"])
+        for cand in candidates:
+            try:
+                r = conn.execute(
+                    "SELECT * FROM score_lines WHERE year=? AND batch=? AND category=? LIMIT 1",
+                    (year, batch, cand),
+                ).fetchone()
+            except sqlite3.Error:
+                return {"ok": False, "error": "score_lines 表不存在"}
+            if r is not None:
+                row = r
+                break
+        if row is None:
+            return {
+                "ok": False, "error": f"未找到 {year} 年 {batch}「{category or '未指定类别'}」的控制线",
+                "year": year, "batch": batch, "category": category,
+            }
+        culture_ok = culture >= row["culture_line"]
+        major_ok = major >= row["major_line"]
+        return {
+            "ok": True,
+            "eligible": bool(culture_ok and major_ok),
+            "year": year,
+            "batch": row["batch"],
+            "category": row["category"],
+            "culture_line": row["culture_line"],
+            "major_line": row["major_line"],
+            "culture_ok": culture_ok,
+            "major_ok": major_ok,
+            "culture_gap": round(culture - row["culture_line"], 1),
+            "major_gap": round(major - row["major_line"], 1),
+            "note": row["note"],
+            "message": (
+                f"{year} 年 {batch}「{row['category']}」控制线：文化 {row['culture_line']} / 专业 {row['major_line']}；"
+                f"你 文化 {culture}（{'过线' if culture_ok else '未过'}）/ 专业 {major}（{'过线' if major_ok else '未过'}）"
+            ),
+        }
+    finally:
+        conn.close()
+
+
 def _default_db_path() -> Path:
     from .config import AppConfig
 
@@ -235,6 +356,8 @@ def _default_db_path() -> Path:
 __all__ = [
     "query_admission_scores",
     "get_score_stats",
+    "get_control_lines",
+    "check_eligibility",
     "list_provinces",
     "get_primary_year",
     "DEFAULT_TOLERANCE",
