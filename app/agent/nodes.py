@@ -25,7 +25,7 @@ from langchain_core.runnables import RunnableConfig
 from .config import AppConfig
 from .llm import LLMError, build_chat_model, invoke_text, task_prompt
 from .rag import RAGSystem
-from .scores import query_admission_scores
+from .scores import CATEGORY_MAJORS, query_admission_scores
 from .state import VolunteerState, merge_unique
 from .tools import (
     default_search_plan,
@@ -828,6 +828,15 @@ class VolunteerNodes:
         if not category:
             return None  # 没有科类无法筛选
 
+        # ★ 戏曲类不进入平行组（走省际联考、非平行组「院校+专业」），不做平行组推荐
+        if "戏曲" in category:
+            return {
+                "recommendations": {"chong": [], "wen": [], "bao": []},
+                "summary": "戏曲类专业走省际联考、安排在非平行组（院校+专业），不参与平行组投档，无法按平行组投档线给出冲稳保推荐。",
+                "gaps": ["戏曲类不走平行组"],
+                "source": "structured",
+            }
+
         db = self.config.scores_db_file if hasattr(self.config, "scores_db_file") else None
 
         # ★ 先做资格判断：文化/专业两条控制线都过才有资格填报本科提前批平行组
@@ -881,12 +890,12 @@ class VolunteerNodes:
                 recs[key].append(
                     {
                         "college": item.get("school", ""),
-                        "major": "（见专业组）",
+                        "major": CATEGORY_MAJORS.get(item.get("category", ""), "（见专业组）"),
                         "stage": item.get("batch", "本科提前批"),
                         "refer_score": f"{item.get('score')}（{year} 投档线，专业组 {item.get('group_no')}）",
                         "probability": "",
                         "reason": f"{year} 年 {item.get('category')} 投档线 {item.get('score')}，{diff_text}",
-                        "risk": "投档线为投档最低分，非录取最低分；专业组内具体专业需另查",
+                        "risk": "投档线为投档最低分，非录取最低分；所列专业为类别典型举例，具体专业以招生计划为准",
                     }
                 )
         if not any(recs.values()):
