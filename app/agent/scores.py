@@ -29,8 +29,12 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("art_mentor.scores")
 
-#: 默认分差窗口（综合分 ± 分）—— 用于把候选分成 冲 / 稳 / 保
+#: 默认分差窗口（综合分 ± 分）—— 检索候选的范围（粗筛）
 DEFAULT_TOLERANCE = 40.0
+#: 「稳」档带宽系数：band = max(2.0, 类别标准差 σ × 此系数)
+#: 用 σ 而非固定分数：密集类别（美术 σ≈23）用窄带，稀疏类别（播音 σ≈50）用宽带，
+#: 从而让「稳」档在不同类别下覆盖相近的「位次比例」，而不是相近的「分数差」。
+WEN_BAND_SIGMA_RATIO = 0.4
 
 
 def _connect(db_path: Path) -> Optional[sqlite3.Connection]:
@@ -77,6 +81,43 @@ def _query_primary_year(conn: sqlite3.Connection) -> Optional[int]:
     except sqlite3.Error:
         pass
     return None
+
+
+def _category_stdev(
+    conn: sqlite3.Connection,
+    *,
+    category: Optional[str],
+    batch: Optional[str],
+    province: Optional[str],
+) -> Optional[float]:
+    """算该类别（主年）投档线的总体标准差 σ，作为分档的动态尺度。
+
+    只取主年（is_primary=1），与推荐逻辑一致；样本不足 2 时返回 None。
+    """
+    where = ["score IS NOT NULL", "is_primary = 1"]
+    params: List[Any] = []
+    if category:
+        where.append("category = ?")
+        params.append(category)
+    if batch:
+        where.append("batch = ?")
+        params.append(batch)
+    if province:
+        where.append("province = ?")
+        params.append(province)
+    try:
+        rows = conn.execute(
+            f"SELECT score FROM admission_scores WHERE {' AND '.join(where)}", params
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    scores = [float(r["score"]) for r in rows if r["score"] is not None]
+    n = len(scores)
+    if n < 2:
+        return None
+    mean = sum(scores) / n
+    variance = sum((x - mean) ** 2 for x in scores) / n  # 总体方差
+    return variance ** 0.5
 
 
 def list_provinces(*, db_path: Optional[Path] = None) -> List[str]:
@@ -159,16 +200,18 @@ def query_admission_scores(
         rows = conn.execute(sql, params).fetchall()
 
         chong, wen, bao = [], [], []
-        band = max(2.0, tolerance * 0.2)  # 「稳」带：与我的分数接近的范围
+        sigma = _category_stdev(conn, category=category, batch=batch, province=province)
+        # 「稳」带 = 我下方 σ×0.4 的范围；σ 拿不到时退回窗口比例兜底
+        band = max(2.0, sigma * WEN_BAND_SIGMA_RATIO) if sigma else max(2.0, tolerance * 0.2)
         for r in rows:
             d = _row_to_dict(r)
-            diff = float(r["score"]) - score  # 正 = 高于我
-            if diff > band:
-                chong.append(d)       # 录取线明显高于我 → 冲
+            diff = float(r["score"]) - score  # 正 = 投档线高于我
+            if diff > 0:
+                chong.append(d)       # 线比我高（哪怕高 1 分）→ 冲
             elif diff >= -band:
-                wen.append(d)         # 与我接近 → 稳
+                wen.append(d)         # 线略低于我（band 内）→ 稳
             else:
-                bao.append(d)         # 明显低于我 → 保
+                bao.append(d)         # 线远低于我 → 保
 
         return {
             "ok": True,
@@ -180,6 +223,8 @@ def query_admission_scores(
             "buckets": {"chong": chong, "wen": wen, "bao": bao},
             "total": len(rows),
             "truncated": len(rows) >= limit,
+            "sigma": round(sigma, 2) if sigma else None,
+            "band": round(band, 2),
             "error": "",
         }
     finally:
@@ -361,4 +406,5 @@ __all__ = [
     "list_provinces",
     "get_primary_year",
     "DEFAULT_TOLERANCE",
+    "WEN_BAND_SIGMA_RATIO",
 ]

@@ -859,6 +859,7 @@ class VolunteerNodes:
             my_score,
             category=category,
             province=province,
+            batch="本科提前批",      # ★ 锁定批次：否则本科提前批与高职专科批的投档线会混在一起分档
             tolerance=40.0,
             include_reference=False,  # ★ 主年 only（来自数据标记，不写死年份）
             limit=200,
