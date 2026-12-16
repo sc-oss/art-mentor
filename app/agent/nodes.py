@@ -25,6 +25,7 @@ from langchain_core.runnables import RunnableConfig
 from .config import AppConfig
 from .llm import LLMError, build_chat_model, invoke_text, task_prompt
 from .rag import RAGSystem
+from .scores import query_admission_scores
 from .state import VolunteerState, merge_unique
 from .tools import (
     default_search_plan,
@@ -378,12 +379,25 @@ class VolunteerNodes:
             else:
                 merged[key] = value
 
+        # 3.5) 本次请求**显式传入**的字段优先级最高：
+        #      模型抽取（尤其离线 Mock）可能覆盖掉用户明确给出的值（如省份），必须再盖回来
+        if isinstance(request_profile, dict):
+            for key, value in request_profile.items():
+                if value not in (None, "", [], {}):
+                    merged[key] = value
+
         # 4) 有文化分与统考分但没有综合分时，补一个可解释的估算
+        #    传 province/category，用该省官方公式（如湖南 = 文化×30% + 专业×70%）
         try:
             culture = float(merged.get("culture_score") or 0)
             province_score = float(merged.get("province_score") or 0)
             if culture and province_score and not merged.get("comprehensive_score"):
-                merged["comprehensive_estimate"] = estimate_comprehensive_score(culture, province_score)
+                merged["comprehensive_estimate"] = estimate_comprehensive_score(
+                    culture,
+                    province_score,
+                    province=str(merged.get("province") or "") or None,
+                    category=str(merged.get("category") or "") or None,
+                )
         except (TypeError, ValueError):
             pass
 
@@ -670,7 +684,12 @@ class VolunteerNodes:
 
     # ================================================================== 8. 推荐
     def recommend(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
-        """生成冲/稳/保三档志愿建议。"""
+        """生成冲/稳/保三档志愿建议。
+
+        优先走「结构化投档线查询」（`scores.py`）：只要画像里有可计算的综合分，
+        就用 SQL 精确分档（2026 主年，2024/2025 参考年不混算）；模型只负责润色理由。
+        拿不到结构化数据时才回落到纯模型生成。
+        """
         self._phase(config, "recommend", "正在生成志愿建议…")
         profile = state.get("profile") or {}
         pool = list(state.get("evidence_pool") or [])
@@ -681,6 +700,32 @@ class VolunteerNodes:
         summary = ""
         gaps: List[str] = list(state.get("gaps") or [])
         follow_ups: List[str] = []
+
+        # --- 先用结构化数据分档（最可靠）---
+        structured = self._structured_recommend(profile)
+        if structured is not None:
+            recommendations = structured["recommendations"]
+            summary = structured["summary"]
+            gaps = structured["gaps"]
+            self._emit(
+                config,
+                {
+                    "type": "recommendation",
+                    "recommendations": recommendations,
+                    "summary": summary,
+                    "gaps": gaps,
+                    "source": "structured",
+                },
+            )
+            return {
+                "recommendations": recommendations,
+                "recommendation_summary": summary,
+                "analysis": summary,
+                "gaps": gaps,
+                "follow_up_questions": follow_ups or list(state.get("follow_up_questions") or []),
+                "needs_more": False,  # 结构化数据已给出结果，无需再补搜
+                "phase": "recommend_done",
+            }
 
         if pool:
             payload, _raw = self._call(
@@ -755,6 +800,72 @@ class VolunteerNodes:
             "follow_up_questions": follow_ups or list(state.get("follow_up_questions") or []),
             "needs_more": needs_more,
             "phase": "recommend_done",
+        }
+
+    def _structured_recommend(self, profile: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """基于结构化投档线数据给出冲稳保三档；没有可用分数时返回 None。
+
+        只使用主年（`is_primary=1`，由数据决定、不写死年份）的数据，
+        绝不把参考年（2024/2025）混入分差计算。
+        省份取自画像；库里没有该省数据时返回 None，回落到模型链路。
+        """
+        combined = profile.get("comprehensive_score")
+        if not combined:
+            est = profile.get("comprehensive_estimate") or {}
+            combined = est.get("comprehensive_score")
+        if not combined:
+            return None
+        try:
+            my_score = float(combined)
+        except (TypeError, ValueError):
+            return None
+
+        province = str(profile.get("province") or "").strip() or None
+        category = str(profile.get("category") or "").strip() or None
+        if not category:
+            return None  # 没有科类无法筛选
+
+        db = self.config.scores_db_file if hasattr(self.config, "scores_db_file") else None
+        result = query_admission_scores(
+            my_score,
+            category=category,
+            province=province,
+            tolerance=40.0,
+            include_reference=False,  # ★ 主年 only（来自数据标记，不写死年份）
+            limit=200,
+            db_path=db,
+        )
+        if not result.get("ok"):
+            return None
+
+        primary_year = result.get("primary_year")
+        recs: Dict[str, List[Dict[str, Any]]] = {"chong": [], "wen": [], "bao": []}
+        for key in ("chong", "wen", "bao"):
+            for item in result["buckets"].get(key) or []:
+                year = item.get("year", primary_year)
+                recs[key].append(
+                    {
+                        "college": item.get("school", ""),
+                        "major": "（见专业组）",
+                        "stage": item.get("batch", "本科提前批"),
+                        "refer_score": f"{item.get('score')}（{year} 投档线，专业组 {item.get('group_no')}）",
+                        "probability": "",
+                        "reason": f"{year} 年 {item.get('category')} 投档线 {item.get('score')}，"
+                                  f"与你 {my_score:.1f} 分相差 {item.get('score') - my_score:+.1f} 分",
+                        "risk": "投档线为投档最低分，非录取最低分；专业组内具体专业需另查",
+                    }
+                )
+        if not any(recs.values()):
+            return None
+        scope = f"{province}{category}" if province else f"（全国）{category}"
+        return {
+            "recommendations": recs,
+            "summary": (
+                f"基于 {primary_year} 年投档线（仅主年，参考年未混入）按综合分 {my_score:.1f} 分分档；"
+                f"{scope} 共 {result['total']} 个候选院校专业组。"
+            ),
+            "gaps": [],
+            "source": "structured",
         }
 
     # ================================================================== 9. 反思补搜

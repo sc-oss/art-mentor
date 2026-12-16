@@ -129,14 +129,29 @@ def web_search(
 # 本地知识库
 # --------------------------------------------------------------------------- #
 def knowledge_base_search(
-    query: str, config: AppConfig, *, limit: Optional[int] = None, rag: Optional[RAGSystem] = None
+    query: str,
+    config: AppConfig,
+    *,
+    limit: Optional[int] = None,
+    year: Optional[int] = None,
+    batch: Optional[str] = None,
+    province: Optional[str] = None,
+    category: Optional[str] = None,
+    rag: Optional[RAGSystem] = None,
 ) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """本地知识库检索。返回 (records, stats)。"""
+    """本地知识库检索。返回 (records, stats)。
+
+    `year` / `batch` / `province` / `category` 为元数据过滤：
+    用于保证考试院数据按年隔离（主年不被参考年混入）与多省份隔离。
+    """
     started = datetime.now()
     system = rag or get_rag_system(config)
     if system is None:
         return [], {"ok": False, "hits": 0, "error": "RAG 未初始化"}
-    records = system.search(query, limit or config.rag_top_k)
+    records = system.search(
+        query, limit or config.rag_top_k,
+        year=year, batch=batch, province=province, category=category,
+    )
     stats = {
         "backend": system.backend,
         "ok": bool(records),
@@ -150,6 +165,9 @@ def knowledge_base_search(
 # --------------------------------------------------------------------------- #
 # 综合分折算（艺考核心计算口径）
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# 综合分折算（艺考核心计算口径）
+# --------------------------------------------------------------------------- #
 # 常见省份/类型的综合分公式（演示口径，真实以各省当年文件为准）
 COMPREHENSIVE_RULES: Dict[str, Dict[str, Any]] = {
     "culture_dominant": {"label": "文化课为主（文化 50% + 专业 50% → 折算为百分制）", "culture": 0.5, "province": 0.5},
@@ -158,20 +176,56 @@ COMPREHENSIVE_RULES: Dict[str, Dict[str, Any]] = {
     "culture_plus_province": {"label": "文化分 + 专业分直接相加（等权）", "culture": 1.0, "province": 1.0},
 }
 
+#: 各省官方综合分公式（已核实的省份）。
+#: 湖南（2026 艺术类招生实施办法 第 23 条）：
+#   音乐/舞蹈/表(导)演/美术与设计/书法/戏曲(专科)：综合成绩 = 文化×30% + 专业统考×70%
+#   播音与主持类：综合成绩 = 文化成绩 + 专业统考成绩
+#: 注意：湖南的专业统考成绩用**原始分**（满分 300），不做 750 折算。
+PROVINCE_FORMULAS: Dict[str, Dict[str, Any]] = {
+    "湖南": {
+        "default": {"culture": 0.30, "province": 0.70, "label": "综合成绩 = 文化成绩×30% + 专业统考成绩×70%"},
+        "播音与主持类": {"culture": 1.0, "province": 1.0, "label": "综合成绩 = 文化成绩 + 专业统考成绩"},
+        "decimals": 1,
+        "note": "湖南 2026：专业统考成绩为原始分（满分300），不做750折算",
+    },
+}
+
 
 def estimate_comprehensive_score(
     culture_score: float,
     province_score: float,
     *,
     rule: str = "culture_dominant",
+    province: Optional[str] = None,
+    category: Optional[str] = None,
     culture_full: float = 750.0,
     province_full: float = 300.0,
 ) -> Dict[str, Any]:
     """按给定口径估算综合分。
 
-    说明：不同省份公式差异很大（有的按百分制折算、有的按原始分加权、有的乘以系数），
-    这里只做「可解释的估算」，并把口径写进返回值，提示以官方文件为准。
+    两种模式：
+      * 传 `province`：用该省官方公式（如湖南 = 文化×30% + 专业×70%，原始分，保留 1 位小数）；
+      * 不传 `province`：用通用估算规则（百分制）。
+    所有返回值都带上 `formula` 与 `disclaimer`，提示以官方文件为准。
     """
+    if province and province in PROVINCE_FORMULAS:
+        spec = PROVINCE_FORMULAS[province]
+        cat_rule = spec.get(category or "") or spec["default"]
+        score = culture_score * cat_rule["culture"] + province_score * cat_rule["province"]
+        decimals = int(spec.get("decimals", 1))
+        return {
+            "rule": f"province:{province}:{category or 'default'}",
+            "label": cat_rule["label"],
+            "formula": cat_rule["label"],
+            "comprehensive_score": round(score, decimals),
+            "culture_score": culture_score,
+            "province_score": province_score,
+            "province": province,
+            "category": category,
+            "decimals": decimals,
+            "note": spec.get("note", ""),
+            "disclaimer": "按生源省当年艺术类招生工作实施办法计算；具体以官方文件为准。",
+        }
     spec = COMPREHENSIVE_RULES.get(rule) or COMPREHENSIVE_RULES["culture_dominant"]
     culture_ratio = culture_score / culture_full if culture_full else 0.0
     province_ratio = province_score / province_full if province_full else 0.0

@@ -179,15 +179,42 @@ class RAGSystem:
             return None
 
     # ------------------------------------------------------------------ 检索
-    def search(self, query: str, k: Optional[int] = None) -> List[Dict[str, Any]]:
-        """检索本地知识库，返回统一结构的记录列表。"""
+    def search(
+        self,
+        query: str,
+        k: Optional[int] = None,
+        *,
+        year: Optional[int] = None,
+        batch: Optional[str] = None,
+        province: Optional[str] = None,
+        category: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """检索本地知识库，返回统一结构的记录列表。
+
+        `year` / `batch` / `province` / `category` 为元数据过滤：
+        用于保证「主年」不被参考年混入（如 2026 vs 2024/2025），
+        以及为多省份数据做隔离。
+        """
         query = (query or "").strip()
         if not query:
             return []
         limit = max(1, int(k or self.config.rag_top_k))
         if self.backend == "milvus" and self._milvus is not None:
-            return self._search_milvus(query, limit)
-        return self._search_local(query, limit)
+            records = self._search_milvus(query, limit)
+        else:
+            records = self._search_local(query, limit)
+        if any(v is not None for v in (year, batch, province, category)):
+            def _md(r: Dict[str, Any]) -> Dict[str, Any]:
+                return r.get("metadata") or {}
+
+            records = [
+                r for r in records
+                if (year is None or str(_md(r).get("year", "")) == str(year))
+                and (batch is None or _md(r).get("batch", "") == batch)
+                and (province is None or _md(r).get("province", "") == province)
+                and (category is None or _md(r).get("art_category", "") == category)
+            ]
+        return records
 
     def _search_milvus(self, query: str, limit: int) -> List[Dict[str, Any]]:
         try:

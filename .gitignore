@@ -25,6 +25,12 @@ logs/
 # scripts/download_hunan_sources.py 重新抓取（该脚本会重建 manifest.json）。
 data/sources/
 
+# 结构化投档线数据库与生成的 RAG 摘要：可随时由脚本重建，且体积较大
+# （hunan_scores.sqlite 约 3MB、corpus_hunan 56 篇），不纳入版本库。
+# 重建：scripts/build_hunan_scores.py → scripts/gen_hunan_corpus.py
+data/hunan_scores.sqlite
+data/corpus_hunan/
+
 # --- 前端 ---
 front/node_modules/
 front/dist/

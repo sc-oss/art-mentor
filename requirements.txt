@@ -35,3 +35,6 @@ python-dotenv==1.1.0
 httpx==0.28.1
 requests==2.32.5
 numpy==2.2.6
+
+# --- Data processing (读 xlsx 投档线表) ---
+openpyxl==3.1.5

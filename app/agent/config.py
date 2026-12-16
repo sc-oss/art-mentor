@@ -127,6 +127,8 @@ class AppConfig:
     # --- 本地降级存储 ---
     sqlite_path: str = "data/art_mentor.db"
     local_vector_dir: str = "data/rag_local"
+    #: 结构化投档线数据库（湖南 2024/2025/2026），供查询工具使用；空字符串表示禁用
+    scores_db_path: str = "data/hunan_scores.sqlite"
 
     # --- 来源（不参与 to_dict 的密钥字段）---
     _config_path: Optional[str] = field(default=None, repr=False, compare=False)
@@ -207,6 +209,9 @@ class AppConfig:
             local_vector_dir=_resolve_str(
                 data, "local_vector_dir", "LOCAL_VECTOR_DIR", "data/rag_local"
             ),
+            scores_db_path=_resolve_str(
+                data, "scores_db_path", "SCORES_DB_PATH", "data/hunan_scores.sqlite"
+            ),
             _config_path=str(config_path),
         )
 
@@ -234,6 +239,13 @@ class AppConfig:
     @property
     def vector_dir(self) -> Path:
         return self.resolve_path(self.local_vector_dir)
+
+    @property
+    def scores_db_file(self) -> Optional[Path]:
+        """结构化投档线数据库路径；未配置时返回 None。"""
+        if not self.scores_db_path:
+            return None
+        return self.resolve_path(self.scores_db_path)
 
     # ---------------------------------------------------------------- 视图
     @property

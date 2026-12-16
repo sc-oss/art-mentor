@@ -32,5 +32,6 @@
   "web_search_provider": "bocha",
   "web_search_count": 6,
   "sqlite_path": "data/art_mentor.db",
-  "local_vector_dir": "data/rag_local"
+  "local_vector_dir": "data/rag_local",
+  "scores_db_path": "data/hunan_scores.sqlite"
 }
