@@ -137,12 +137,14 @@ def knowledge_base_search(
     batch: Optional[str] = None,
     province: Optional[str] = None,
     category: Optional[str] = None,
+    use_embedding: bool = True,
     rag: Optional[RAGSystem] = None,
 ) -> tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """本地知识库检索。返回 (records, stats)。
 
     `year` / `batch` / `province` / `category` 为元数据过滤：
     用于保证考试院数据按年隔离（主年不被参考年混入）与多省份隔离。
+    `use_embedding=False` 时走纯关键词检索（跳过向量化，快，适合闲聊场景）。
     """
     started = datetime.now()
     system = rag or get_rag_system(config)
@@ -151,6 +153,7 @@ def knowledge_base_search(
     records = system.search(
         query, limit or config.rag_top_k,
         year=year, batch=batch, province=province, category=category,
+        use_embedding=use_embedding,
     )
     stats = {
         "backend": system.backend,

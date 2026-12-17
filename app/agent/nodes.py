@@ -315,11 +315,33 @@ class VolunteerNodes:
 
     # ================================================================== 2. 闲聊
     def chitchat(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
-        """不相关输入的普通对话。"""
+        """不相关输入的普通对话：先检索一次本地知识库，命中的内容一并给模型参考。"""
         query = str(state.get("query") or "")
         self._phase(config, "chitchat", "正在回复…")
         memory_context = self._memory_context(state)
-        prompt = f"{memory_context}\n\n用户说：{query}" if memory_context else f"用户说：{query}"
+
+        # ★ 即使意图判为不相关，也先检索一次本地知识库，让模型能基于知识库作答
+        #   闲聊场景用关键词检索（跳过向量化），避免等待可能较慢的向量化服务
+        rag_context = ""
+        if self.rag is not None:
+            try:
+                records, _stats = knowledge_base_search(
+                    query, self.config, rag=self.rag, limit=3, use_embedding=False
+                )
+                if records:
+                    lines = [
+                        f"- {r['title']}：{str(r.get('snippet') or '')[:300]}"
+                        for r in records
+                    ]
+                    rag_context = (
+                        "【本地知识库检索结果（仅供参考，若与用户问题无关可忽略）】\n"
+                        + "\n".join(lines)
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("闲聊前本地知识库检索失败：%s", exc)
+
+        parts = [p for p in (memory_context, rag_context) if p]
+        prompt = "\n\n".join(parts) + f"\n\n用户说：{query}" if parts else f"用户说：{query}"
         answer = ""
         try:
             model = self._llm("chitchat", 0.6)

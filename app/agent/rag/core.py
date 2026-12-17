@@ -188,21 +188,25 @@ class RAGSystem:
         batch: Optional[str] = None,
         province: Optional[str] = None,
         category: Optional[str] = None,
+        use_embedding: bool = True,
     ) -> List[Dict[str, Any]]:
         """检索本地知识库，返回统一结构的记录列表。
 
         `year` / `batch` / `province` / `category` 为元数据过滤：
         用于保证「主年」不被参考年混入（如 2026 vs 2024/2025），
         以及为多省份数据做隔离。
+
+        `use_embedding=False` 时跳过向量化，走纯关键词检索：
+        适合闲聊等对精度要求不高、又不想等待向量化服务（可能慢/不可用）的场景。
         """
         query = (query or "").strip()
         if not query:
             return []
         limit = max(1, int(k or self.config.rag_top_k))
-        if self.backend == "milvus" and self._milvus is not None:
+        if use_embedding and self.backend == "milvus" and self._milvus is not None:
             records = self._search_milvus(query, limit)
         else:
-            records = self._search_local(query, limit)
+            records = self._search_local(query, limit, use_embedding=use_embedding)
         if any(v is not None for v in (year, batch, province, category)):
             def _md(r: Dict[str, Any]) -> Dict[str, Any]:
                 return r.get("metadata") or {}
@@ -240,11 +244,11 @@ class RAGSystem:
             )
         return records
 
-    def _search_local(self, query: str, limit: int) -> List[Dict[str, Any]]:
+    def _search_local(self, query: str, limit: int, use_embedding: bool = True) -> List[Dict[str, Any]]:
         if self._local is None:
             return []
         vector = None
-        if self._probe_embedding():
+        if use_embedding and self._probe_embedding():
             try:
                 vector = self.embeddings.embed_query(query)
             except EmbeddingUnavailable:
