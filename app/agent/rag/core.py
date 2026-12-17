@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from ..config import AppConfig
-from .embeddings import EmbeddingClient, EmbeddingUnavailable
+from .embeddings import EmbeddingClient, EmbeddingUnavailable, normalize_embedding_url
 from .local_store import LocalVectorStore
 
 logger = logging.getLogger("art_mentor.rag")
@@ -100,8 +100,12 @@ class RAGSystem:
 
     def __init__(self, config: AppConfig, *, force_backend: Optional[str] = None) -> None:
         self.config = config
+        # embedding 服务可指向内网私服（OpenAI 兼容 /v1/embeddings）；留空则走 DashScope
         self.embeddings = EmbeddingClient(
-            api_key=config.api_key, model=config.embedding_model, timeout=config.llm_timeout
+            api_key=config.embedding_api_key or config.api_key,
+            model=config.embedding_model,
+            timeout=config.embedding_timeout or config.llm_timeout,
+            base_url=normalize_embedding_url(config.embedding_base_url),
         )
         self._lock = threading.Lock()
         self._embedding_ok: Optional[bool] = None
@@ -410,6 +414,7 @@ class RAGSystem:
             "backend": self.backend,
             "collection": self.config.rag_collection,
             "embedding_model": self.config.embedding_model,
+            "embedding_base_url": self.embeddings.base_url,
             # 尚未探测过时，如实反映「是否配置了向量化」，而不是笼统报 false
             "embedding_ok": (
                 bool(self._embedding_ok)
@@ -444,6 +449,7 @@ class RAGSystem:
             "documents": stats["documents"],
             "embedding_ok": embedding["ok"],
             "embedding_model": stats["embedding_model"],
+            "embedding_base_url": stats.get("embedding_base_url", ""),
             "dim": embedding["dim"] or stats["dim"],
             "error": embedding["error"] or stats["last_error"],
         }

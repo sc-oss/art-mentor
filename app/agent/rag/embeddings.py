@@ -26,6 +26,25 @@ DASHSCOPE_EMBED_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddi
 DEFAULT_BATCH_SIZE = 10
 
 
+def normalize_embedding_url(base_url: str) -> str:
+    """把用户填的基址规范成完整的 /v1/embeddings 端点。
+
+    支持三种写法：
+      * 留空                     → DashScope 默认地址
+      * http://host:port         → http://host:port/v1/embeddings
+      * http://host:port/v1      → http://host:port/v1/embeddings
+      * http://host:port/v1/embeddings → 原样使用
+    """
+    url = (base_url or "").strip().rstrip("/")
+    if not url:
+        return DASHSCOPE_EMBED_URL
+    if url.endswith("/embeddings"):
+        return url
+    if url.endswith("/v1"):
+        return f"{url}/embeddings"
+    return f"{url}/v1/embeddings"
+
+
 class EmbeddingUnavailable(RuntimeError):
     """向量化服务不可用（缺少 Key、网络错误、限流等）。"""
 
@@ -46,7 +65,7 @@ class EmbeddingClient:
         self.model = model
         self.timeout = timeout
         self.batch_size = max(1, batch_size)
-        self.base_url = base_url
+        self.base_url = normalize_embedding_url(base_url)
         self._dim: Optional[int] = None
         self._cache: Dict[str, List[float]] = {}
         self._last_error: str = ""
@@ -148,4 +167,4 @@ class EmbeddingClient:
             return {"ok": False, "model": self.model, "dim": self._dim, "error": str(exc)}
 
 
-__all__ = ["EmbeddingClient", "EmbeddingUnavailable", "DASHSCOPE_EMBED_URL"]
+__all__ = ["EmbeddingClient", "EmbeddingUnavailable", "DASHSCOPE_EMBED_URL", "normalize_embedding_url"]

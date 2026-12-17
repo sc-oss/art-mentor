@@ -81,6 +81,13 @@ class AppConfig:
     api_key: str = ""
     model: str = "qwen-plus"
     embedding_model: str = "text-embedding-v1"
+    #: 自定义 embedding 服务基址（OpenAI 兼容 /v1/embeddings），如内网私服
+    #: http://192.168.1.10:11434/v1；留空则使用 DashScope 官方地址
+    embedding_base_url: str = ""
+    #: 自定义 embedding 服务密钥；留空则回退到 api_key
+    embedding_api_key: str = ""
+    #: embedding 请求超时（秒）
+    embedding_timeout: int = 30
     summary_model: str = "qwen-plus"
     llm_base_url: str = ""
     llm_timeout: int = 60
@@ -152,6 +159,15 @@ class AppConfig:
             model=_resolve_str(data, "model", "MODEL", "qwen-plus"),
             embedding_model=_resolve_str(
                 data, "embedding_model", "EMBEDDING_MODEL", "text-embedding-v1"
+            ),
+            embedding_base_url=_resolve_str(
+                data, "embedding_base_url", "EMBEDDING_BASE_URL", ""
+            ),
+            embedding_api_key=_resolve_str(
+                data, "embedding_api_key", "EMBEDDING_API_KEY", ""
+            ),
+            embedding_timeout=_resolve_int(
+                data, "embedding_timeout", "EMBEDDING_TIMEOUT", 30
             ),
             summary_model=_resolve_str(data, "summary_model", "SUMMARY_MODEL", "qwen-plus"),
             llm_base_url=_resolve_str(data, "llm_base_url", "LLM_BASE_URL", ""),
