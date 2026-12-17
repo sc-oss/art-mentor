@@ -86,8 +86,16 @@ class AppConfig:
     embedding_base_url: str = ""
     #: 自定义 embedding 服务密钥；留空则回退到 api_key
     embedding_api_key: str = ""
-    #: embedding 请求超时（秒）
-    embedding_timeout: int = 30
+    #: embedding 请求超时（秒）；超时后主备都不可用则降级为关键词检索
+    embedding_timeout: int = 10
+    #: 备用 embedding 服务基址（主服务不可用时回退），留空则不启用备用
+    embedding_fallback_base_url: str = ""
+    #: 备用 embedding 服务密钥；留空则回退到 api_key
+    embedding_fallback_api_key: str = ""
+    #: 备用 embedding 模型名（如 text-embedding-v3），留空由 base_url 触发时默认 text-embedding-v3
+    embedding_fallback_model: str = ""
+    #: 备用模型输出维度（如 1024）；0 表示不显式指定、使用模型默认维度
+    embedding_fallback_dimensions: int = 0
     summary_model: str = "qwen-plus"
     llm_base_url: str = ""
     llm_timeout: int = 60
@@ -167,7 +175,19 @@ class AppConfig:
                 data, "embedding_api_key", "EMBEDDING_API_KEY", ""
             ),
             embedding_timeout=_resolve_int(
-                data, "embedding_timeout", "EMBEDDING_TIMEOUT", 30
+                data, "embedding_timeout", "EMBEDDING_TIMEOUT", 10
+            ),
+            embedding_fallback_base_url=_resolve_str(
+                data, "embedding_fallback_base_url", "EMBEDDING_FALLBACK_BASE_URL", ""
+            ),
+            embedding_fallback_api_key=_resolve_str(
+                data, "embedding_fallback_api_key", "EMBEDDING_FALLBACK_API_KEY", ""
+            ),
+            embedding_fallback_model=_resolve_str(
+                data, "embedding_fallback_model", "EMBEDDING_FALLBACK_MODEL", ""
+            ),
+            embedding_fallback_dimensions=_resolve_int(
+                data, "embedding_fallback_dimensions", "EMBEDDING_FALLBACK_DIMENSIONS", 0
             ),
             summary_model=_resolve_str(data, "summary_model", "SUMMARY_MODEL", "qwen-plus"),
             llm_base_url=_resolve_str(data, "llm_base_url", "LLM_BASE_URL", ""),

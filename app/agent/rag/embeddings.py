@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -60,12 +61,14 @@ class EmbeddingClient:
         timeout: float = 30.0,
         batch_size: int = DEFAULT_BATCH_SIZE,
         base_url: str = DASHSCOPE_EMBED_URL,
+        dimensions: Optional[int] = None,
     ) -> None:
         self.api_key = (api_key or "").strip()
         self.model = model
         self.timeout = timeout
         self.batch_size = max(1, batch_size)
         self.base_url = normalize_embedding_url(base_url)
+        self.dimensions = int(dimensions) if dimensions else None
         self._dim: Optional[int] = None
         self._cache: Dict[str, List[float]] = {}
         self._last_error: str = ""
@@ -121,6 +124,8 @@ class EmbeddingClient:
             "Content-Type": "application/json",
         }
         payload: Dict[str, Any] = {"model": self.model, "input": texts}
+        if self.dimensions:
+            payload["dimensions"] = self.dimensions
         started = time.perf_counter()
         try:
             with httpx.Client(timeout=self.timeout) as client:
@@ -167,4 +172,154 @@ class EmbeddingClient:
             return {"ok": False, "model": self.model, "dim": self._dim, "error": str(exc)}
 
 
-__all__ = ["EmbeddingClient", "EmbeddingUnavailable", "DASHSCOPE_EMBED_URL", "normalize_embedding_url"]
+class FallbackEmbeddingClient:
+    """主备 embedding 客户端：主服务失败（超时/网络错误）时回退到备用服务。
+
+    要求主备模型输出维度一致，否则向量无法在同一向量库里比较。
+    通过 `expected_dim` 与运行时校验保证：维度不一致会抛 `EmbeddingUnavailable`，
+    由上层 RAGSystem 降级为关键词检索。
+
+    主服务失败后会在 `primary_down_seconds` 内跳过主服务、直接用备用服务，
+    避免每次都等待主服务超时。
+    """
+
+    def __init__(
+        self,
+        primary: EmbeddingClient,
+        fallback: Optional[EmbeddingClient] = None,
+        *,
+        expected_dim: Optional[int] = None,
+        primary_down_seconds: float = 120.0,
+    ) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.expected_dim = int(expected_dim) if expected_dim else None
+        self.primary_down_seconds = float(primary_down_seconds)
+        self._primary_down_until = 0.0
+        self._dim: Optional[int] = None
+        self._last_error = ""
+        self._mode = "primary"
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------------ 属性
+    @property
+    def base_url(self) -> str:
+        return self.primary.base_url
+
+    @property
+    def fallback_base_url(self) -> str:
+        return self.fallback.base_url if self.fallback is not None else ""
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.primary.configured or (self.fallback and self.fallback.configured))
+
+    @property
+    def dim(self) -> Optional[int]:
+        return self._dim or self.primary.dim or (self.fallback.dim if self.fallback else None)
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
+
+    # ------------------------------------------------------------------ 内部
+    def _validate(self, vector: Sequence[float]) -> List[float]:
+        if not vector:
+            raise EmbeddingUnavailable("向量化返回空向量")
+        n = len(vector)
+        if self.expected_dim and n != self.expected_dim:
+            raise EmbeddingUnavailable(
+                f"向量维度不一致：知识库期望 {self.expected_dim} 维，服务返回 {n} 维"
+                "（换了模型需要重建向量库）"
+            )
+        if self._dim is None:
+            self._dim = n
+        elif n != self._dim:
+            raise EmbeddingUnavailable(
+                f"向量维度不一致：首次 {self._dim} 维，本次 {n} 维"
+            )
+        return list(vector)
+
+    def _can_try_primary(self) -> bool:
+        if self.fallback is None or not self.fallback.configured:
+            return True
+        return time.time() >= self._primary_down_until
+
+    def _mark_primary_down(self) -> None:
+        if self.fallback is not None and self.fallback.configured:
+            self._primary_down_until = time.time() + self.primary_down_seconds
+
+    # ------------------------------------------------------------------ 对外
+    def embed_query(self, text: str) -> List[float]:
+        errors: List[str] = []
+        if self._can_try_primary():
+            try:
+                vector = self._validate(self.primary.embed_query(text))
+                self._mode = "primary"
+                self._last_error = ""
+                return vector
+            except EmbeddingUnavailable as exc:
+                errors.append(f"primary: {exc}")
+                self._mark_primary_down()
+        if self.fallback is not None and self.fallback.configured:
+            try:
+                vector = self._validate(self.fallback.embed_query(text))
+                self._mode = "fallback"
+                self._last_error = ""
+                return vector
+            except EmbeddingUnavailable as exc:
+                errors.append(f"fallback: {exc}")
+        self._last_error = "; ".join(errors) or "向量化不可用"
+        raise EmbeddingUnavailable(self._last_error)
+
+    def embed_documents(self, texts: Sequence[str]) -> List[List[float]]:
+        texts = [str(t or "") for t in texts]
+        if not texts:
+            return []
+        errors: List[str] = []
+        if self._can_try_primary():
+            try:
+                vectors = [self._validate(v) for v in self.primary.embed_documents(texts)]
+                self._mode = "primary"
+                self._last_error = ""
+                return vectors
+            except EmbeddingUnavailable as exc:
+                errors.append(f"primary: {exc}")
+                self._mark_primary_down()
+        if self.fallback is not None and self.fallback.configured:
+            try:
+                vectors = [self._validate(v) for v in self.fallback.embed_documents(texts)]
+                self._mode = "fallback"
+                self._last_error = ""
+                return vectors
+            except EmbeddingUnavailable as exc:
+                errors.append(f"fallback: {exc}")
+        self._last_error = "; ".join(errors) or "向量化不可用"
+        raise EmbeddingUnavailable(self._last_error)
+
+    def health(self) -> Dict[str, Any]:
+        """健康检查：优先主服务，主服务不可用时试备用服务。"""
+        candidates: List[tuple[str, EmbeddingClient]] = []
+        if self.fallback is not None and self.fallback.configured and not self._can_try_primary():
+            candidates = [("fallback", self.fallback), ("primary", self.primary)]
+        else:
+            candidates = [("primary", self.primary)]
+            if self.fallback is not None and self.fallback.configured:
+                candidates.append(("fallback", self.fallback))
+        last: Dict[str, Any] = {"ok": False, "model": self.primary.model, "dim": self._dim, "error": "未配置"}
+        for name, client in candidates:
+            result = client.health()
+            result["mode"] = name
+            if result.get("ok"):
+                return result
+            last = result
+        return last
+
+
+__all__ = [
+    "EmbeddingClient",
+    "FallbackEmbeddingClient",
+    "EmbeddingUnavailable",
+    "DASHSCOPE_EMBED_URL",
+    "normalize_embedding_url",
+]

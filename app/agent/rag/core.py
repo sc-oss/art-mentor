@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from ..config import AppConfig
-from .embeddings import EmbeddingClient, EmbeddingUnavailable, normalize_embedding_url
+from .embeddings import EmbeddingClient, EmbeddingUnavailable, FallbackEmbeddingClient, normalize_embedding_url
 from .local_store import LocalVectorStore
 
 logger = logging.getLogger("art_mentor.rag")
@@ -100,12 +100,24 @@ class RAGSystem:
 
     def __init__(self, config: AppConfig, *, force_backend: Optional[str] = None) -> None:
         self.config = config
-        # embedding 服务可指向内网私服（OpenAI 兼容 /v1/embeddings）；留空则走 DashScope
-        self.embeddings = EmbeddingClient(
+        # 主 embedding 服务可指向内网私服（OpenAI 兼容 /v1/embeddings）；留空则走 DashScope
+        primary = EmbeddingClient(
             api_key=config.embedding_api_key or config.api_key,
             model=config.embedding_model,
             timeout=config.embedding_timeout or config.llm_timeout,
             base_url=normalize_embedding_url(config.embedding_base_url),
+        )
+        fallback: Optional[EmbeddingClient] = None
+        if config.embedding_fallback_base_url or config.embedding_fallback_model:
+            fallback = EmbeddingClient(
+                api_key=config.embedding_fallback_api_key or config.api_key,
+                model=config.embedding_fallback_model or "text-embedding-v3",
+                timeout=config.embedding_timeout or config.llm_timeout,
+                base_url=normalize_embedding_url(config.embedding_fallback_base_url),
+                dimensions=config.embedding_fallback_dimensions or None,
+            )
+        self.embeddings: Any = (
+            FallbackEmbeddingClient(primary, fallback) if fallback is not None else primary
         )
         self._lock = threading.Lock()
         self._embedding_ok: Optional[bool] = None
@@ -121,6 +133,14 @@ class RAGSystem:
             self.backend = "milvus" if self._milvus is not None else "local"
         if self.backend == "local":
             self._local = LocalVectorStore(config.vector_dir / "rag.sqlite3")
+        # 把「已有向量库的维度」告诉 embedding 客户端，用于回退时校验维度一致
+        if self._local is not None and isinstance(self.embeddings, FallbackEmbeddingClient):
+            try:
+                stored_dim = int(self._local.count().get("dim") or 0)
+                if stored_dim:
+                    self.embeddings.expected_dim = stored_dim
+            except Exception:  # noqa: BLE001
+                pass
         logger.info(
             "RAG 后端=%s collection=%s 向量模型=%s",
             self.backend,
@@ -154,7 +174,11 @@ class RAGSystem:
 
     # ------------------------------------------------------------------ 向量化
     def _probe_embedding(self, *, ttl: float = 300.0) -> bool:
-        """探测向量化是否可用（结果缓存 5 分钟，避免每次检索都试错）。"""
+        """探测向量化是否可用（结果缓存 5 分钟，避免每次检索都试错）。
+
+        除「能不能用」之外，还校验返回维度与已入库向量是否一致；
+        不一致（例如换了模型但没重建向量库）视为不可用，降级为关键词检索。
+        """
         now = time.time()
         if self._embedding_ok is not None and now - self._embedding_checked_at < ttl:
             return self._embedding_ok
@@ -162,7 +186,18 @@ class RAGSystem:
             if self._embedding_ok is not None and now - self._embedding_checked_at < ttl:
                 return self._embedding_ok
             try:
-                self.embeddings.embed_query("探测")
+                vector = self.embeddings.embed_query("探测")
+                stored_dim = 0
+                if self._local is not None:
+                    try:
+                        stored_dim = int(self._local.count().get("dim") or 0)
+                    except Exception:  # noqa: BLE001
+                        stored_dim = 0
+                if stored_dim and vector and len(vector) != stored_dim:
+                    raise EmbeddingUnavailable(
+                        f"向量维度不一致：知识库为 {stored_dim} 维，服务返回 {len(vector)} 维"
+                        "（换了模型需要重建向量库）"
+                    )
                 self._embedding_ok = True
                 self._last_error = ""
             except EmbeddingUnavailable as exc:
@@ -415,6 +450,7 @@ class RAGSystem:
             "collection": self.config.rag_collection,
             "embedding_model": self.config.embedding_model,
             "embedding_base_url": self.embeddings.base_url,
+            "embedding_fallback_base_url": getattr(self.embeddings, "fallback_base_url", ""),
             # 尚未探测过时，如实反映「是否配置了向量化」，而不是笼统报 false
             "embedding_ok": (
                 bool(self._embedding_ok)
@@ -450,6 +486,8 @@ class RAGSystem:
             "embedding_ok": embedding["ok"],
             "embedding_model": stats["embedding_model"],
             "embedding_base_url": stats.get("embedding_base_url", ""),
+            "embedding_fallback_base_url": stats.get("embedding_fallback_base_url", ""),
+            "embedding_mode": embedding.get("mode", ""),
             "dim": embedding["dim"] or stats["dim"],
             "error": embedding["error"] or stats["last_error"],
         }
