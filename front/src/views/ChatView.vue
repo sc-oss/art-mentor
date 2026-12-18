@@ -5,6 +5,7 @@ import { RouterLink } from 'vue-router'
 import { ApiError, fetchHealth, fetchHistory, fetchOptions, resetThread, streamChat } from '@/api/client'
 import ChatSidebar from '@/components/ChatSidebar.vue'
 import Composer from '@/components/Composer.vue'
+import ExtensionQuestions from '@/components/ExtensionQuestions.vue'
 import FollowUpChips from '@/components/FollowUpChips.vue'
 import MessageBubble from '@/components/MessageBubble.vue'
 import PhaseTimeline from '@/components/PhaseTimeline.vue'
@@ -73,6 +74,44 @@ const welcomeGreeting = computed(() => {
   const province = profileDraft.value.province
   const category = profileDraft.value.category
   return province && category ? `你好，${province}的${category}考生` : '有什么可以帮你的？'
+})
+
+/** 扩展性问题：基于最后一条带推荐卡片的回答生成，历史会话也能显示 */
+const extensionQuestions = computed(() => {
+  const lastAssistant = [...messages.value].reverse().find((item) => item.role === 'assistant')
+  const recs = lastAssistant?.recommendations
+  if (!lastAssistant || !recs) return []
+  const buckets = ['chong', 'wen', 'bao'] as const
+  const hasAny = buckets.some((key) => {
+    const items = recs[key]
+    return Array.isArray(items) && items.length > 0
+  })
+  if (!hasAny) return []
+
+  const pool: string[] = []
+  for (const key of buckets) {
+    const items = recs[key]
+    if (Array.isArray(items) && items.length > 0) {
+      const first = items[0]
+      const college = first && typeof first.college === 'string' ? first.college : ''
+      if (college) {
+        pool.push(`帮我分析一下「${college}」这个专业组的录取机会和风险`)
+        break
+      }
+    }
+  }
+  pool.push('这些院校的学费和招生计划人数大概是多少？')
+  pool.push('如果文化课再提高 20 分，冲稳保梯度会怎么变？')
+  pool.push('帮我对比一下这些院校的录取难度和所在城市')
+  pool.push('这些院校里哪些是公办、哪些是民办？')
+  pool.push('这个分数段还有哪些保底院校可以补充？')
+  const province = profileDraft.value.province
+  const category = profileDraft.value.category
+  if (province && category) {
+    pool.push(`${province}${category}还有哪些批次和院校可以报？`)
+  }
+  const existing = new Set(followUps.value)
+  return pool.filter((question) => !existing.has(question)).slice(0, 6)
 })
 
 /* ------------------------------------------------------------------ */
@@ -548,6 +587,12 @@ onBeforeUnmount(() => {
             <FollowUpChips
               v-if="!streaming && messages.length > 0 && followUps.length > 0"
               :chips="followUps"
+              @pick="usePrompt"
+            />
+
+            <ExtensionQuestions
+              v-if="!streaming && extensionQuestions.length > 0"
+              :questions="extensionQuestions"
               @pick="usePrompt"
             />
           </template>

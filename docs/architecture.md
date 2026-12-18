@@ -98,6 +98,7 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 历史会话中的旧版长回答在展示时会由 `front/src/utils/legacy.ts` 自动清理：去掉「参考资料」、「下一步要补充的信息」、审计提示与「暂不推荐」等旧段落，推荐卡片仍保留。
 助手消息的推荐卡片通过 `message_artifacts` 表（按回答内容哈希关联）持久化，`runtime.history()` 回放时挂回 `recommendations` 字段，刷新页面仍能显示冲/稳/保卡片。
 `splitDisclaimer()` 会把回答末尾的「数据与合规提示」拆出，渲染在推荐卡片最下方；推荐面板按档分行（冲 → 稳 → 保），每档内卡片横向铺开并自动换行（桌面约 5 张/行，窄屏自动减列）。
+回答最下方再追加「扩展提问」建议（由最后一条带推荐卡片的回答生成，历史会话同样显示，点击填入输入框）。
 
 ---
 
@@ -177,6 +178,7 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | [components/SourceList.vue](../front/src/components/SourceList.vue) | 来源列表 + 引用高亮（当前不在消息气泡中展示，保留组件备用） |
 | [components/ChatSidebar.vue](../front/src/components/ChatSidebar.vue) | 侧栏：新对话 + 当前会话；**左下角考生画像入口 + 画像编辑弹窗**（移动端抽屉） |
 | [components/Composer.vue](../front/src/components/Composer.vue) | 聊天输入框：自动增高、圆形发送 / 停止按钮 |
+| [components/ExtensionQuestions.vue](../front/src/components/ExtensionQuestions.vue) | 回答最下方的「扩展提问」建议（基于推荐卡片生成，点击填入输入框） |
 | [utils/markdown.ts](../front/src/utils/markdown.ts) | 轻量 Markdown→HTML（转义防 XSS） |
 | [utils/legacy.ts](../front/src/utils/legacy.ts) | 旧版长回答展示层清理（去审计/参考资料/下一步/暂不推荐旧段落，保留推荐卡片） |
 
