@@ -675,12 +675,26 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* 全局 body 为了聊天页设置了 overflow: hidden；管理端这里必须自己成为滚动容器。
+   用 position: fixed + inset: 0 + overflow-y: auto，页面内容超出视口时上下滚动。 */
 .admin-shell {
-  min-height: 100vh;
-  max-width: 1440px;
-  margin: 0 auto;
+  position: fixed;
+  inset: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   padding: 26px clamp(14px, 3vw, 44px) 64px;
   color: var(--text);
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+}
+
+/* 内容限宽 1440 并居中，滚动条保持在视口最右侧 */
+.admin-shell > * {
+  max-width: 1440px;
+  margin-left: auto;
+  margin-right: auto;
 }
 
 .admin-header {
