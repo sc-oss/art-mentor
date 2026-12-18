@@ -242,6 +242,18 @@ class FallbackEmbeddingClient:
     def last_error(self) -> str:
         return self._last_error
 
+    @property
+    def last_mode(self) -> str:
+        """最近一次成功调用使用的是主服务还是备用服务：primary / fallback。"""
+        return self._mode
+
+    @property
+    def last_model(self) -> str:
+        """最近一次成功调用实际使用的 embedding 模型名。"""
+        if self._mode == "fallback" and self.fallback is not None:
+            return self.fallback.model
+        return self.primary.model
+
     # ------------------------------------------------------------------ 内部
     def _validate(self, vector: Sequence[float]) -> List[float]:
         if not vector:

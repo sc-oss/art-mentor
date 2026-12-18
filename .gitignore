@@ -7,6 +7,13 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+jieba.cache
+pip-build-env-*/
+pip-install-*/
+pip-ephem-wheel-cache-*/
+pip-metadata-*/
+pip-unpack-*/
+pip-requirements-*/
 
 # --- 本地临时与运行时数据 ---
 .tmp/

@@ -125,12 +125,13 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | [tools.py](../app/agent/tools.py) | 博查搜索、知识库检索、综合分折算、检索计划兜底 |
 | [checkpointer.py](../app/agent/checkpointer.py) | postgres → redis → memory 降级；连接生命周期 |
 
-### RAG
+### RAG（LlamaIndex 检索引擎）
 | 文件 | 职责 |
 | --- | --- |
-| [rag/core.py](../app/agent/rag/core.py) | `RAGSystem`：milvus/local 双后端、检索、灌库、统计 |
-| [rag/embeddings.py](../app/agent/rag/embeddings.py) | DashScope 兼容模式向量化（1536 维），带缓存 |
-| [rag/local_store.py](../app/agent/rag/local_store.py) | SQLite + NumPy 本地向量库；中文二元组关键词兜底 |
+| [rag/core.py](../app/agent/rag/core.py) | `RAGSystem`：LlamaIndex 混合检索（向量+BM25 RRF）、灌库、统计；元数据过滤/年份隔离 |
+| [rag/llama_components.py](../app/agent/rag/llama_components.py) | LlamaIndex 组件：`PlatformEmbedding`（BaseEmbedding 适配）、`BM25Index/BM25Retriever`、`VectorRetriever`、`HybridRetriever`（加权 RRF） |
+| [rag/embeddings.py](../app/agent/rag/embeddings.py) | Embedding 主备链：主 bge-m3（本地 Ollama）→ 备 DashScope v3（1024）→ 关键词兜底；超时/维度校验/内网代理绕过 |
+| [rag/local_store.py](../app/agent/rag/local_store.py) | SQLite + NumPy 本地向量库：文本（含无向量兜底）+ 向量持久化 |
 | [rag/ingest.py](../app/agent/rag/ingest.py) | 灌库 CLI：`--path/--rebuild/--stats/--search` |
 
 ### Memory
@@ -177,8 +178,9 @@ Agent 层的 `config.py` **在模块导入时就 load_dotenv**，所以 CLI、�
 | 会话状态 | Postgres checkpointer | Redis → 内存 | 地址为空或 TCP 不通 |
 | 短期记忆 | Redis list+TTL | SQLite | 同上 |
 | 长期记忆 | Postgres | SQLite | 同上 |
-| 语义检索 | Milvus | 本地向量库（SQLite+NumPy） | `ENABLE_MILVUS=false` 或 host 为空/不可达 |
-| 向量化 | DashScope 1536 维 | 关键词检索（中文二元组） | 无 Key 或调用失败（结果缓存 5 分钟） |
+| 语义记忆 | Milvus | 本地 SQLite 语义检索 | `ENABLE_MILVUS=false` 或 host 为空/不可达 |
+| 本地知识库检索 | LlamaIndex 全局混合（向量 + BM25，RRF） | 纯 BM25 关键词 | embedding 不可用 / 维度不一致（自动，5 分钟探测缓存） |
+| 向量化 | 主 bge-m3（本地 Ollama） | 备 DashScope v3（1024）→ 关键词检索 | 主服务超时/不可达 → 备用；主备均失败或维度不一致 → 关键词 |
 | 联网搜索 | 博查 | 空结果 + 审计提示 | 无 Key / 额度用尽 / 网络失败 |
 | 模型 | ChatTongyi | Mock（离线样例） | `LLM_PROVIDER=mock`；真实调用失败时节点走规则兜底 |
 | 最终答复 | 模型生成 | `_fallback_answer()` 结构化拼接 | 模型调用失败 |
@@ -195,4 +197,4 @@ Agent 层的 `config.py` **在模块导入时就 load_dotenv**，所以 CLI、�
    多轮上下文靠短期记忆注入，不依赖图的持久状态。
 3. **节点级流式**：无 token 级打字机效果（见 roadmap 第 5 节第 2 条）。
 4. **无鉴权**：接口没有身份校验，`user_id` 由客户端自报。
-5. **本地向量库上限**：数千到数万条分块（本项目 42 条），再大要走 Milvus。
+5. **本地向量库上限**：数千到数万条分块（本项目 81 篇 / 约 176 块），再大需要接入外部向量库（Milvus / Qdrant）。

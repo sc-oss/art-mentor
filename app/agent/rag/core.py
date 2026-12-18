@@ -1,63 +1,83 @@
-"""RAG 系统：本地知识库的检索与灌库。
+"""RAG 系统：基于 LlamaIndex 的本地知识库检索与灌库。
 
-两套后端，接口完全一致：
-  * milvus：`ENABLE_MILVUS=true` + `MILVUS_HOST` 可达时使用，适合大规模数据；
-  * local ：默认后端，SQLite + NumPy 本地向量检索（无需任何外部服务）。
+检索链路（融合 company_rag 的做法）：
+    句子切分（LlamaIndex SentenceSplitter）
+      → 向量检索（LocalVectorStore 余弦相似度，走主备 embedding 链路）
+      ∥ BM25 关键词检索（jieba 倒排索引）
+      → 加权 RRF 融合（LlamaIndex HybridRetriever）
+      → 元数据过滤（year/province/category，宽松语义）
+      → 可选 DashScope Rerank
+      → 返回统一记录
 
-向量化统一走 `EmbeddingClient`（DashScope text-embedding-v1，1536 维）；
-向量化不可用时自动切换为关键词检索，不会抛异常打断主流程。
+Embedding 主流程不变：主 bge-m3（本地 Ollama）→ 备 DashScope v3（1024）→ 关键词兜底。
+向量化不可用时自动切换为纯 BM25 关键词检索，不抛异常打断主流程。
+
+存储仍是本地 SQLite（`LocalVectorStore`，chunks 文本 + 可选向量），
+保证「向量化不可用时也能存文本并做关键词检索」，这是纯 VectorStoreIndex 做不到的。
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import socket
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
+import httpx
+from llama_index.core.node_parser import SentenceSplitter
+from llama_index.core.schema import NodeWithScore, QueryBundle
+
 from ..config import AppConfig
-from .embeddings import EmbeddingClient, EmbeddingUnavailable, FallbackEmbeddingClient, normalize_embedding_url
+from .embeddings import (
+    EmbeddingClient,
+    EmbeddingUnavailable,
+    FallbackEmbeddingClient,
+    normalize_embedding_url,
+)
+from .llama_components import (
+    BM25Index,
+    BM25Retriever,
+    HybridRetriever,
+    PlatformEmbedding,
+    VectorRetriever,
+)
 from .local_store import LocalVectorStore
 
 logger = logging.getLogger("art_mentor.rag")
 
 DEFAULT_SEPARATORS = ["\n\n", "\n", "。", "！", "？", "；", "，", " ", ""]
+DASHSCOPE_RERANK_URL = (
+    "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
+)
 
 
 def split_text(text: str, chunk_size: int = 500, chunk_overlap: int = 50) -> List[str]:
-    """切分文本：优先用 langchain 的递归切分器，缺失时退化为段落切分。"""
+    """切分文本：优先 LlamaIndex `SentenceSplitter`，失败时退化为段落切分。"""
     text = (text or "").strip()
     if not text:
         return []
     try:
-        from langchain_text_splitters import RecursiveCharacterTextSplitter
-
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=chunk_size,
-            chunk_overlap=chunk_overlap,
-            length_function=len,
-            separators=DEFAULT_SEPARATORS,
-        )
+        splitter = SentenceSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
         return [chunk for chunk in splitter.split_text(text) if chunk.strip()]
-    except ImportError:  # pragma: no cover
-        chunks: List[str] = []
-        buffer = ""
-        for paragraph in text.split("\n\n"):
-            if len(buffer) + len(paragraph) + 2 <= chunk_size:
-                buffer = f"{buffer}\n\n{paragraph}" if buffer else paragraph
-            else:
-                if buffer:
-                    chunks.append(buffer)
-                while len(paragraph) > chunk_size:
-                    chunks.append(paragraph[:chunk_size])
-                    paragraph = paragraph[chunk_size - chunk_overlap :]
-                buffer = paragraph
-        if buffer:
-            chunks.append(buffer)
-        return [chunk for chunk in chunks if chunk.strip()]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("SentenceSplitter 切分失败，回退段落切分：%s", exc)
+    chunks: List[str] = []
+    buffer = ""
+    for paragraph in text.split("\n\n"):
+        if len(buffer) + len(paragraph) + 2 <= chunk_size:
+            buffer = f"{buffer}\n\n{paragraph}" if buffer else paragraph
+        else:
+            if buffer:
+                chunks.append(buffer)
+            while len(paragraph) > chunk_size:
+                chunks.append(paragraph[:chunk_size])
+                paragraph = paragraph[chunk_size - chunk_overlap :]
+            buffer = paragraph
+    if buffer:
+        chunks.append(buffer)
+    return [chunk for chunk in chunks if chunk.strip()]
 
 
 def parse_front_matter(raw: str) -> tuple[Dict[str, Any], str]:
@@ -87,16 +107,8 @@ def parse_front_matter(raw: str) -> tuple[Dict[str, Any], str]:
     return metadata, "\n".join(lines[end_index + 1 :]).lstrip("\n")
 
 
-def _tcp_ok(host: str, port: int, timeout: float = 3.0) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
-
-
 class RAGSystem:
-    """本地知识库门面。"""
+    """本地知识库门面（LlamaIndex 检索引擎 + 本地 SQLite 存储）。"""
 
     def __init__(self, config: AppConfig, *, force_backend: Optional[str] = None) -> None:
         self.config = config
@@ -119,50 +131,26 @@ class RAGSystem:
         self.embeddings: Any = (
             FallbackEmbeddingClient(primary, fallback) if fallback is not None else primary
         )
+        # LlamaIndex BaseEmbedding 适配（向量检索用）
+        self.embed_model = PlatformEmbedding(self.embeddings, model_name=config.embedding_model)
         self._lock = threading.Lock()
         self._embedding_ok: Optional[bool] = None
         self._embedding_checked_at: float = 0.0
         self._last_error: str = ""
+        self._model_mismatch_warned = False
         self.backend = "local"
-        self._milvus = None
-        self._local: Optional[LocalVectorStore] = None
-
-        backend = (force_backend or ("milvus" if config.enable_milvus and config.milvus_host else "local")).lower()
-        if backend == "milvus":
-            self._milvus = self._try_milvus()
-            self.backend = "milvus" if self._milvus is not None else "local"
-        if self.backend == "local":
-            self._local = LocalVectorStore(config.vector_dir / "rag.sqlite3")
+        self._local = LocalVectorStore(config.vector_dir / "rag.sqlite3")
+        self._retrieval_mode = str(getattr(config, "rag_retrieval_mode", "hybrid") or "hybrid").lower()
+        self._bm25_lock = threading.Lock()
+        self._bm25_version = -1
+        self._bm25_index: Optional[BM25Index] = None
+        if force_backend and str(force_backend).lower() == "milvus":
+            logger.warning("RAG 已切换为 LlamaIndex 本地引擎，忽略 milvus 后端请求")
         logger.info(
-            "RAG 后端=%s collection=%s 向量模型=%s",
-            self.backend,
-            config.rag_collection,
+            "RAG 引擎=LlamaIndex 模式=%s 存储=local 向量模型=%s",
+            self._retrieval_mode,
             config.embedding_model,
         )
-
-    # ------------------------------------------------------------------ Milvus
-    def _try_milvus(self) -> Any:
-        host, port = self.config.milvus_host, int(self.config.milvus_port)
-        if not _tcp_ok(host, port):
-            logger.warning("Milvus %s:%s 不可达，RAG 降级为本地向量库", host, port)
-            self._last_error = f"Milvus {host}:{port} 不可达"
-            return None
-        try:
-            from langchain_milvus import Milvus
-
-            store = Milvus(
-                embedding_function=_EmbeddingAdapter(self.embeddings),
-                collection_name=self.config.rag_collection,
-                connection_args={"uri": f"http://{host}:{port}"},
-                auto_id=True,
-            )
-            store.similarity_search("健康检查", k=1)
-            logger.info("Milvus 连接成功：%s:%s/%s", host, port, self.config.rag_collection)
-            return store
-        except Exception as exc:  # noqa: BLE001
-            self._last_error = f"{type(exc).__name__}: {exc}"
-            logger.warning("Milvus 初始化失败，RAG 降级为本地向量库：%s", exc)
-            return None
 
     # ------------------------------------------------------------------ 向量化
     def _probe_embedding(self, *, ttl: float = 300.0) -> bool:
@@ -179,12 +167,7 @@ class RAGSystem:
                 return self._embedding_ok
             try:
                 vector = self.embeddings.embed_query("探测")
-                stored_dim = 0
-                if self._local is not None:
-                    try:
-                        stored_dim = int(self._local.count().get("dim") or 0)
-                    except Exception:  # noqa: BLE001
-                        stored_dim = 0
+                stored_dim = int(self._local.count().get("dim") or 0)
                 if stored_dim and vector and len(vector) != stored_dim:
                     raise EmbeddingUnavailable(
                         f"向量维度不一致：知识库为 {stored_dim} 维，服务返回 {len(vector)} 维"
@@ -192,12 +175,35 @@ class RAGSystem:
                     )
                 self._embedding_ok = True
                 self._last_error = ""
+                self._warn_if_store_model_mismatch()
             except EmbeddingUnavailable as exc:
                 self._embedding_ok = False
                 self._last_error = str(exc)
                 logger.warning("向量化不可用，检索退化为关键词模式：%s", exc)
             self._embedding_checked_at = time.time()
             return self._embedding_ok
+
+    def _active_embedding_model(self) -> str:
+        """当前生效的 embedding 模型名（主/备实际使用的那一个）。"""
+        last_model = getattr(self.embeddings, "last_model", None)
+        if isinstance(last_model, str) and last_model:
+            return last_model
+        return str(self.config.embedding_model)
+
+    def _warn_if_store_model_mismatch(self) -> None:
+        """向量库的生成模型与当前查询 embedding 模型不一致时告警（一次）。"""
+        if self._model_mismatch_warned:
+            return
+        stored_model = self._local.get_meta("embedding_model")
+        active_model = self._active_embedding_model()
+        if stored_model and active_model and stored_model != active_model:
+            self._model_mismatch_warned = True
+            logger.warning(
+                "向量库由 %s 生成，当前查询向量来自 %s，二者向量空间不同，检索质量可能下降；"
+                "请重建向量库（--rebuild）",
+                stored_model,
+                active_model,
+            )
 
     def _embed(self, texts: Sequence[str]) -> Optional[List[List[float]]]:
         if not texts or not self._probe_embedding():
@@ -210,6 +216,159 @@ class RAGSystem:
             return None
 
     # ------------------------------------------------------------------ 检索
+    def _get_bm25_index(self) -> Optional[BM25Index]:
+        """按需构建 / 复用 BM25 索引（数据版本变化时重建）。"""
+        version = self._local.version
+        with self._bm25_lock:
+            if self._bm25_index is not None and self._bm25_version == version:
+                return self._bm25_index
+            chunks = self._local.list_chunks()
+            if not chunks:
+                self._bm25_index = None
+                self._bm25_version = version
+                return None
+            nodes = [self._chunk_to_text_node(chunk) for chunk in chunks]
+            try:
+                self._bm25_index = BM25Index(nodes)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("BM25 索引构建失败，降级为纯向量检索：%s", exc)
+                self._bm25_index = None
+            self._bm25_version = version
+            return self._bm25_index
+
+    @staticmethod
+    def _chunk_to_text_node(chunk: Dict[str, Any]) -> Any:
+        """把存储里的分块转成 LlamaIndex TextNode（BM25 用）。"""
+        from llama_index.core.schema import TextNode
+
+        metadata = {
+            "doc_id": chunk.get("doc_id", ""),
+            "title": chunk.get("title", ""),
+            "source": chunk.get("source", ""),
+            **(chunk.get("metadata") or {}),
+        }
+        return TextNode(text=chunk.get("content", ""), id_=chunk.get("chunk_id", ""), metadata=metadata)
+
+    def _build_retriever(self, fetch_limit: int, vector_ok: bool) -> Any:
+        """根据检索模式与向量可用性组装 LlamaIndex 检索器。"""
+        mode = self._retrieval_mode
+        if mode not in {"hybrid", "vector", "keyword"}:
+            mode = "hybrid"
+        vector: Optional[VectorRetriever] = None
+        if vector_ok and mode in {"hybrid", "vector"}:
+            vector = VectorRetriever(
+                store=self._local,
+                embed_model=self.embed_model,
+                top_k=max(int(getattr(self.config, "rag_similarity_top_k", 15)), fetch_limit),
+            )
+        bm25: Optional[BM25Retriever] = None
+        if mode in {"hybrid", "keyword"} or vector is None:
+            bm25_index = self._get_bm25_index()
+            if bm25_index is not None and bm25_index.nodes:
+                bm25 = BM25Retriever(
+                    bm25_index,
+                    top_k=max(int(getattr(self.config, "rag_sparse_top_k", 20)), fetch_limit),
+                )
+        if mode == "vector":
+            return vector or bm25
+        if mode == "keyword":
+            return bm25 or vector
+        if vector is not None and bm25 is not None:
+            return HybridRetriever(
+                vector,
+                bm25,
+                rrf_k=int(getattr(self.config, "rag_rrf_k", 60)),
+                fused_top_k=fetch_limit,
+                vector_weight=float(getattr(self.config, "rag_vector_weight", 1.0)),
+                sparse_weight=float(getattr(self.config, "rag_sparse_weight", 1.0)),
+            )
+        return vector or bm25
+
+    @staticmethod
+    def _to_record(node_with_score: NodeWithScore) -> Dict[str, Any]:
+        node = node_with_score.node
+        metadata = dict(getattr(node, "metadata", None) or {})
+        return {
+            "doc_id": str(metadata.get("doc_id", "")),
+            "title": str(metadata.get("title", "")),
+            "source": str(metadata.get("source", "")),
+            "snippet": str(getattr(node, "text", "") or ""),
+            "score": round(float(node_with_score.score or 0.0), 4),
+            "metadata": metadata,
+            "chunk_id": str(getattr(node, "node_id", "") or ""),
+        }
+
+    @staticmethod
+    def _keep_record(
+        record: Dict[str, Any],
+        *,
+        year: Optional[int],
+        batch: Optional[str],
+        province: Optional[str],
+        category: Optional[str],
+    ) -> bool:
+        """宽松元数据过滤：缺省或「全国/通用」视为通用，始终保留。"""
+        md = record.get("metadata") or {}
+        p = md.get("province")
+        if province is not None and p not in (None, "", "全国", "通用"):
+            if p != province:
+                return False
+        c = md.get("art_category")
+        if category is not None and c not in (None, ""):
+            if c != category:
+                return False
+        # year：只对官方逐年数据生效，通用方法/政策文档不按年过滤
+        if year is not None and md.get("source_type") == "official":
+            y = md.get("year")
+            if y not in (None, "") and str(y) != str(year):
+                return False
+        b = md.get("batch")
+        if batch is not None and b not in (None, ""):
+            if b != batch:
+                return False
+        return True
+
+    def _maybe_rerank(self, query: str, records: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
+        """可选重排：仅当配置了 rag_reranker_provider=dashscope 时调用。"""
+        provider = str(getattr(self.config, "rag_reranker_provider", "") or "").strip().lower()
+        if provider != "dashscope" or not records:
+            return records
+        api_key = getattr(self.config, "embedding_fallback_api_key", "") or self.config.api_key
+        if not api_key:
+            logger.warning("未配置 DashScope Key，跳过重排")
+            return records
+        url = str(getattr(self.config, "dashscope_rerank_url", "") or DASHSCOPE_RERANK_URL)
+        model = str(getattr(self.config, "rag_reranker_model", "") or "qwen3.7-text-rerank")
+        top_n = min(limit, len(records))
+        payload = {
+            "model": model,
+            "input": {"query": query, "documents": [r.get("snippet", "") for r in records]},
+            "parameters": {"return_documents": False, "top_n": top_n},
+        }
+        try:
+            with httpx.Client(timeout=15) as client:
+                response = client.post(
+                    url,
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json=payload,
+                )
+            if response.status_code != 200:
+                logger.warning("重排失败 HTTP %s，回退检索分数排序", response.status_code)
+                return records
+            body = response.json()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("重排请求失败，回退检索分数排序：%s", exc)
+            return records
+        ranked: List[Dict[str, Any]] = []
+        for item in (body.get("output") or {}).get("results", []):
+            index = item.get("index")
+            if not isinstance(index, int) or not 0 <= index < len(records):
+                continue
+            record = dict(records[index])
+            record["score"] = round(float(item.get("relevance_score") or 0.0), 4)
+            ranked.append(record)
+        return ranked or records
+
     def search(
         self,
         query: str,
@@ -228,101 +387,45 @@ class RAGSystem:
           * category：文档缺 `art_category` 视为通用，保留；否则需精确匹配；
           * year：仅对 `source_type == "official"`（官方逐年数据）生效，
             通用方法/政策文档（seed 等）不按年过滤；官方文档缺年份则保留。
-        用于保证「主年」不被参考年混入，同时不误伤通用知识文档。
 
-        `use_embedding=False` 时跳过向量化，走纯关键词检索：
-        适合闲聊等对精度要求不高、又不想等待向量化服务（可能慢/不可用）的场景。
+        `use_embedding=False` 时跳过向量检索，只走 BM25（闲聊等场景，快）。
         """
         query = (query or "").strip()
         if not query:
+            return []
+        if self._local.count()["chunks"] == 0:
             return []
         limit = max(1, int(k or self.config.rag_top_k))
         filters_active = any(v is not None for v in (year, batch, province, category))
         # 有过滤时先多取候选，过滤后再截断，避免「先取 top-k 再过滤」导致结果过少
         fetch_limit = limit * 3 if filters_active else limit
-        if use_embedding and self.backend == "milvus" and self._milvus is not None:
-            records = self._search_milvus(query, fetch_limit)
-        else:
-            records = self._search_local(query, fetch_limit, use_embedding=use_embedding)
-        if filters_active:
-            def _md(r: Dict[str, Any]) -> Dict[str, Any]:
-                return r.get("metadata") or {}
-
-            def _keep(r: Dict[str, Any]) -> bool:
-                md = _md(r)
-                # province：缺省或「全国/通用」→ 保留；否则精确匹配
-                p = md.get("province")
-                if province is not None and p not in (None, "", "全国", "通用"):
-                    if p != province:
-                        return False
-                # category：缺省 → 保留；否则按 art_category 精确匹配
-                c = md.get("art_category")
-                if category is not None and c not in (None, ""):
-                    if c != category:
-                        return False
-                # year：只对官方逐年数据生效，通用文档不按年过滤
-                if year is not None and md.get("source_type") == "official":
-                    y = md.get("year")
-                    if y not in (None, "") and str(y) != str(year):
-                        return False
-                # batch：缺省 → 保留；否则精确匹配
-                b = md.get("batch")
-                if batch is not None and b not in (None, ""):
-                    if b != batch:
-                        return False
-                return True
-
-            records = [r for r in records if _keep(r)][:limit]
-        return records
-
-    def _search_milvus(self, query: str, limit: int) -> List[Dict[str, Any]]:
-        try:
-            hits = self._milvus.similarity_search_with_score(query, k=limit)  # type: ignore[union-attr]
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Milvus 检索失败，本次回退本地向量库：%s", exc)
-            if self._local is None:
-                self._local = LocalVectorStore(self.config.vector_dir / "rag.sqlite3")
-            return self._search_local(query, limit)
-        records: List[Dict[str, Any]] = []
-        for document, score in hits:
-            metadata = dict(document.metadata or {})
-            records.append(
-                {
-                    "doc_id": metadata.get("doc_id", ""),
-                    "title": metadata.get("title") or Path(str(metadata.get("source", ""))).name,
-                    "source": metadata.get("source", ""),
-                    "snippet": document.page_content,
-                    "score": round(float(score), 4),
-                    "metadata": metadata,
-                    "chunk_id": metadata.get("chunk_id", ""),
-                }
-            )
-        return records
-
-    def _search_local(self, query: str, limit: int, use_embedding: bool = True) -> List[Dict[str, Any]]:
-        if self._local is None:
+        vector_ok = bool(
+            use_embedding
+            and self._retrieval_mode != "keyword"
+            and self._probe_embedding()
+        )
+        retriever = self._build_retriever(fetch_limit, vector_ok)
+        if retriever is None:
             return []
-        vector = None
-        if use_embedding and self._probe_embedding():
-            try:
-                vector = self.embeddings.embed_query(query)
-            except EmbeddingUnavailable:
-                vector = None
-        # 统一记录结构（与 Milvus 分支保持一致，避免上游取不到 snippet）
-        records: List[Dict[str, Any]] = []
-        for item in self._local.search(query, limit=limit, query_vector=vector):
-            records.append(
-                {
-                    "doc_id": item.get("doc_id", ""),
-                    "title": item.get("title", ""),
-                    "source": item.get("source", ""),
-                    "snippet": item.get("content", ""),
-                    "score": item.get("score", 0.0),
-                    "metadata": item.get("metadata", {}),
-                    "chunk_id": item.get("chunk_id", ""),
-                }
-            )
-        return records
+        try:
+            nodes = retriever.retrieve(QueryBundle(query_str=query))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("LlamaIndex 检索失败，返回空结果：%s", exc)
+            nodes = []
+        records = [self._to_record(item) for item in nodes]
+        if filters_active:
+            records = [
+                r
+                for r in records
+                if self._keep_record(
+                    r, year=year, batch=batch, province=province, category=category
+                )
+            ]
+        records = self._maybe_rerank(query, records, limit)
+        cutoff = float(getattr(self.config, "rag_score_cutoff", 0.0) or 0.0)
+        if cutoff > 0.0:
+            records = [r for r in records if float(r.get("score") or 0.0) >= cutoff]
+        return records[:limit]
 
     def search_text(self, query: str, k: Optional[int] = None) -> str:
         """把检索结果拼成给模型看的文本。"""
@@ -339,39 +442,27 @@ class RAGSystem:
 
     # ------------------------------------------------------------------ 灌库
     def ingest_documents(self, documents: Sequence[Dict[str, Any]]) -> Dict[str, int]:
-        """写入已经切分好的分块；每项 {doc_id,title,source,content,metadata}。"""
+        """写入已经切分好的分块；每项 {doc_id,title,source,content,metadata}。
+
+        一次性对所有分块向量化（内部按批），失败则存纯文本（关键词检索仍可用）。
+        """
         documents = [doc for doc in documents if str(doc.get("content") or "").strip()]
         if not documents:
             return {"documents": 0, "chunks": 0}
         vectors = self._embed([str(doc["content"]) for doc in documents])
-        if self.backend == "milvus" and self._milvus is not None:
-            try:
-                from langchain_core.documents import Document
-
-                payload = [
-                    Document(
-                        page_content=str(doc["content"]),
-                        metadata={
-                            "doc_id": doc.get("doc_id", ""),
-                            "title": doc.get("title", ""),
-                            "source": doc.get("source", ""),
-                            **(doc.get("metadata") or {}),
-                        },
-                    )
-                    for doc in documents
-                ]
-                self._milvus.add_documents(payload)
-                return {
-                    "documents": len({str(doc.get("doc_id", "")) for doc in documents}),
-                    "chunks": len(payload),
-                }
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Milvus 写入失败，转存本地向量库：%s", exc)
-                if self._local is None:
-                    self._local = LocalVectorStore(self.config.vector_dir / "rag.sqlite3")
-        if self._local is None:
-            self._local = LocalVectorStore(self.config.vector_dir / "rag.sqlite3")
         written = self._local.add_chunks(documents, vectors)
+        if vectors is not None and written:
+            active_model = self._active_embedding_model()
+            try:
+                self._local.set_meta("embedding_model", active_model)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("写入 embedding 模型元数据失败：%s", exc)
+            if getattr(self.embeddings, "last_mode", "primary") == "fallback":
+                logger.warning(
+                    "本次向量由备用 embedding（%s）生成（主服务不可用）；"
+                    "主服务恢复后建议重建向量库（--rebuild）以保持查询/入库向量同模型",
+                    active_model,
+                )
         return {
             "documents": len({str(doc.get("doc_id", "")) for doc in documents}),
             "chunks": written,
@@ -401,7 +492,7 @@ class RAGSystem:
         return self.ingest_documents(documents)
 
     def ingest_paths(self, paths: Iterable[str | Path], *, rebuild: bool = False) -> Dict[str, Any]:
-        """灌入 Markdown / 文本文件或目录。"""
+        """灌入 Markdown / 文本文件或目录（全部文件收集完后一次性向量化）。"""
         files: List[Path] = []
         for raw in paths:
             path = Path(raw)
@@ -416,7 +507,7 @@ class RAGSystem:
 
         if rebuild:
             self.reset()
-        total_chunks = 0
+        all_documents: List[Dict[str, Any]] = []
         skipped: List[str] = []
         for file in files:
             try:
@@ -428,72 +519,76 @@ class RAGSystem:
             metadata, body = parse_front_matter(raw)
             title = str(metadata.get("title") or file.stem)
             doc_id = str(metadata.get("doc_id") or file.stem)
-            result = self.ingest_text(
-                body,
-                source=str(file),
-                title=title,
-                doc_id=doc_id,
-                metadata={
-                    key: value
-                    for key, value in metadata.items()
-                    if key not in {"title", "doc_id"}
-                },
-            )
-            total_chunks += result["chunks"]
+            chunks = split_text(body, self.config.rag_chunk_size, self.config.rag_chunk_overlap)
+            base_metadata = {
+                key: value for key, value in metadata.items() if key not in {"title", "doc_id"}
+            }
+            for index, chunk in enumerate(chunks):
+                all_documents.append(
+                    {
+                        "doc_id": doc_id,
+                        "title": title,
+                        "source": str(file),
+                        "content": chunk,
+                        "metadata": {
+                            **base_metadata,
+                            "chunk_index": index,
+                            "chunk_total": len(chunks),
+                        },
+                    }
+                )
+        result = self.ingest_documents(all_documents)
         return {
             "files": len(files),
             "documents": len(files) - len(skipped),
-            "chunks": total_chunks,
+            "chunks": result["chunks"],
             "skipped": skipped,
             "rebuild": rebuild,
         }
 
     def reset(self) -> int:
-        removed = 0
-        if self._local is not None:
-            removed += self._local.reset()
-        # 清空 embedding 客户端已学的维度，重建时可换成不同维度的模型
+        removed = self._local.reset()
         if isinstance(self.embeddings, FallbackEmbeddingClient):
             self.embeddings.reset_dim()
         self._embedding_ok = None
         self._embedding_checked_at = 0.0
-        if self.backend == "milvus" and self._milvus is not None:
-            try:
-                self._milvus.drop()  # type: ignore[union-attr]
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("删除 Milvus collection 失败：%s", exc)
+        self._model_mismatch_warned = False
+        with self._bm25_lock:
+            self._bm25_index = None
+            self._bm25_version = -1
         return removed
 
     # ------------------------------------------------------------------ 统计
     def stats(self) -> Dict[str, Any]:
         info: Dict[str, Any] = {
             "backend": self.backend,
+            "engine": "llamaindex",
+            "retrieval_mode": self._retrieval_mode,
             "collection": self.config.rag_collection,
             "embedding_model": self.config.embedding_model,
             "embedding_base_url": self.embeddings.base_url,
             "embedding_fallback_base_url": getattr(self.embeddings, "fallback_base_url", ""),
-            # 尚未探测过时，如实反映「是否配置了向量化」，而不是笼统报 false
             "embedding_ok": (
                 bool(self._embedding_ok)
                 if self._embedding_ok is not None
                 else self.embeddings.configured
             ),
             "dim": self.embeddings.dim or 0,
+            "store_embedding_model": self._local.get_meta("embedding_model"),
             "documents": 0,
             "chunks": 0,
             "available": True,
             "last_error": self._last_error,
         }
-        if self._local is not None:
-            counts = self._local.count()
-            info.update(
-                {
-                    "documents": counts["documents"],
-                    "chunks": counts["chunks"],
-                    "vectorized": counts["vectorized"],
-                    "dim": counts["dim"] or info["dim"],
-                }
-            )
+        counts = self._local.count()
+        info.update(
+            {
+                "documents": counts["documents"],
+                "chunks": counts["chunks"],
+                "vectorized": counts["vectorized"],
+                "dim": counts["dim"] or info["dim"],
+            }
+        )
         return info
 
     def health(self) -> Dict[str, Any]:
@@ -502,6 +597,8 @@ class RAGSystem:
         return {
             "ok": True,
             "backend": stats["backend"],
+            "engine": "llamaindex",
+            "retrieval_mode": stats["retrieval_mode"],
             "chunks": stats["chunks"],
             "documents": stats["documents"],
             "embedding_ok": embedding["ok"],
@@ -509,22 +606,10 @@ class RAGSystem:
             "embedding_base_url": stats.get("embedding_base_url", ""),
             "embedding_fallback_base_url": stats.get("embedding_fallback_base_url", ""),
             "embedding_mode": embedding.get("mode", ""),
+            "store_embedding_model": stats.get("store_embedding_model", ""),
             "dim": embedding["dim"] or stats["dim"],
             "error": embedding["error"] or stats["last_error"],
         }
-
-
-class _EmbeddingAdapter:
-    """把 EmbeddingClient 适配成 LangChain Embeddings（Milvus 需要）。"""
-
-    def __init__(self, client: EmbeddingClient) -> None:
-        self._client = client
-
-    def embed_documents(self, texts: List[str]) -> List[List[float]]:  # noqa: D102
-        return self._client.embed_documents(texts)
-
-    def embed_query(self, text: str) -> List[float]:  # noqa: D102
-        return self._client.embed_query(text)
 
 
 # --------------------------------------------------------------------------- #

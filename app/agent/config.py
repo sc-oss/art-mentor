@@ -72,6 +72,17 @@ def _resolve_bool(data: Dict[str, Any], key: str, env_key: str, default: bool) -
     return _as_bool(raw)
 
 
+def _resolve_float(data: Dict[str, Any], key: str, env_key: str, default: float) -> float:
+    env_value = _env(env_key)
+    raw: Any = env_value if env_value is not None else data.get(key)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    try:
+        return float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+
+
 @dataclass(frozen=True)
 class AppConfig:
     """运行期配置（不可变，会话级覆盖用 with_overrides）。"""
@@ -133,6 +144,23 @@ class AppConfig:
     rag_chunk_overlap: int = 50
     rag_top_k: int = 5
     rag_corpus_dir: str = "data/corpus"
+    #: 检索模式：hybrid（向量+BM25，RRF 融合）| vector | keyword
+    rag_retrieval_mode: str = "hybrid"
+    #: 混合检索各路召回数量（向量 / BM25）
+    rag_similarity_top_k: int = 15
+    rag_sparse_top_k: int = 20
+    #: RRF 融合参数
+    rag_rrf_k: int = 60
+    rag_vector_weight: float = 1.0
+    rag_sparse_weight: float = 1.0
+    #: 分数下限（0 表示不限；>0 时过滤低分片段）
+    rag_score_cutoff: float = 0.0
+    #: 可选重排：留空/ none 不启用；dashscope 用百炼 text-rerank
+    rag_reranker_provider: str = ""
+    rag_reranker_model: str = ""
+    dashscope_rerank_url: str = (
+        "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
+    )
 
     # --- 联网搜索 ---
     web_search_provider: str = "bocha"  # bocha | offline
@@ -236,6 +264,35 @@ class AppConfig:
             rag_chunk_overlap=_resolve_int(data, "rag_chunk_overlap", "RAG_CHUNK_OVERLAP", 50),
             rag_top_k=_resolve_int(data, "rag_top_k", "RAG_TOP_K", 5),
             rag_corpus_dir=_resolve_str(data, "rag_corpus_dir", "RAG_CORPUS_DIR", "data/corpus"),
+            rag_retrieval_mode=_resolve_str(
+                data, "rag_retrieval_mode", "RAG_RETRIEVAL_MODE", "hybrid"
+            ).lower(),
+            rag_similarity_top_k=_resolve_int(
+                data, "rag_similarity_top_k", "RAG_SIMILARITY_TOP_K", 15
+            ),
+            rag_sparse_top_k=_resolve_int(data, "rag_sparse_top_k", "RAG_SPARSE_TOP_K", 20),
+            rag_rrf_k=_resolve_int(data, "rag_rrf_k", "RAG_RRF_K", 60),
+            rag_vector_weight=_resolve_float(
+                data, "rag_vector_weight", "RAG_VECTOR_WEIGHT", 1.0
+            ),
+            rag_sparse_weight=_resolve_float(
+                data, "rag_sparse_weight", "RAG_SPARSE_WEIGHT", 1.0
+            ),
+            rag_score_cutoff=_resolve_float(
+                data, "rag_score_cutoff", "RAG_SCORE_CUTOFF", 0.0
+            ),
+            rag_reranker_provider=_resolve_str(
+                data, "rag_reranker_provider", "RAG_RERANKER", ""
+            ).lower(),
+            rag_reranker_model=_resolve_str(
+                data, "rag_reranker_model", "RAG_RERANKER_MODEL", ""
+            ),
+            dashscope_rerank_url=_resolve_str(
+                data,
+                "dashscope_rerank_url",
+                "DASHSCOPE_RERANK_URL",
+                "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank",
+            ),
             web_search_provider=_resolve_str(
                 data, "web_search_provider", "WEB_SEARCH_PROVIDER", "bocha"
             ).lower(),

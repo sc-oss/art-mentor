@@ -73,6 +73,7 @@ class LocalVectorStore:
         self._matrix: Optional[np.ndarray] = None
         self._matrix_ids: List[str] = []
         self._chunk_cache: Dict[str, Dict[str, Any]] = {}
+        self._version: int = 0  # 每次写入/删除自增，用于上层缓存（BM25 索引）失效
         self._init_schema()
 
     # ------------------------------------------------------------------ 基础
@@ -98,8 +99,27 @@ class LocalVectorStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc ON rag_chunks(doc_id);
                 CREATE INDEX IF NOT EXISTS idx_rag_chunks_source ON rag_chunks(source);
+                CREATE TABLE IF NOT EXISTS rag_meta (
+                    k TEXT PRIMARY KEY,
+                    v TEXT
+                );
                 """
             )
+
+    # ------------------------------------------------------------------ 元数据
+    def set_meta(self, key: str, value: str) -> None:
+        """写入库级元数据（例如生成向量所用的 embedding 模型）。"""
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                "INSERT INTO rag_meta (k, v) VALUES (?, ?) "
+                "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                (str(key), str(value)),
+            )
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        with self._lock, self._connect() as connection:
+            row = connection.execute("SELECT v FROM rag_meta WHERE k = ?", (str(key),)).fetchone()
+        return str(row[0]) if row and row[0] is not None else default
 
     # ------------------------------------------------------------------ 写入
     def add_chunks(
@@ -138,6 +158,7 @@ class LocalVectorStore:
                 rows,
             )
         self._matrix = None
+        self._version += 1
         logger.info("本地向量库写入 %s 个分块（含向量 %s 条）", len(rows), sum(1 for r in rows if r[5]))
         return len(rows)
 
@@ -146,15 +167,47 @@ class LocalVectorStore:
             cursor = connection.execute("DELETE FROM rag_chunks WHERE source = ?", (source,))
             deleted = cursor.rowcount or 0
         self._matrix = None
+        self._version += 1
         return deleted
 
     def reset(self) -> int:
         with self._lock, self._connect() as connection:
             cursor = connection.execute("DELETE FROM rag_chunks")
             deleted = cursor.rowcount or 0
+            connection.execute("DELETE FROM rag_meta")
         self._matrix = None
         self._chunk_cache.clear()
+        self._version += 1
         return deleted
+
+    @property
+    def version(self) -> int:
+        """数据版本号：写入/删除/重置后自增，供上层判断缓存是否失效。"""
+        return self._version
+
+    def list_chunks(self) -> List[Dict[str, Any]]:
+        """返回全部分块（文本 + 元数据，不含向量），供 BM25 等关键词检索使用。"""
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT id, doc_id, title, source, content, metadata FROM rag_chunks"
+            ).fetchall()
+        chunks: List[Dict[str, Any]] = []
+        for row in rows:
+            try:
+                metadata = json.loads(row["metadata"] or "{}")
+            except (TypeError, ValueError):
+                metadata = {}
+            chunks.append(
+                {
+                    "chunk_id": str(row["id"]),
+                    "doc_id": str(row["doc_id"] or ""),
+                    "title": str(row["title"] or ""),
+                    "source": str(row["source"] or ""),
+                    "content": str(row["content"] or ""),
+                    "metadata": metadata if isinstance(metadata, dict) else {},
+                }
+            )
+        return chunks
 
     # ------------------------------------------------------------------ 统计
     def count(self) -> Dict[str, int]:
@@ -202,7 +255,16 @@ class LocalVectorStore:
             vectors.append(vector)
             ids.append(str(row["id"]))
         if vectors:
-            matrix = np.vstack(vectors)
+            # 防御：维度不一致（换过 embedding 模型但未重建）时只保留同维度的向量
+            first_dim = vectors[0].shape[0]
+            kept = [(v, i) for v, i in zip(vectors, ids) if v.shape[0] == first_dim]
+            if len(kept) != len(vectors):
+                logger.warning(
+                    "向量维度不一致：保留 %s/%s 条 %s 维向量（其余维度已忽略，建议重建向量库）",
+                    len(kept), len(vectors), first_dim,
+                )
+            matrix = np.vstack([v for v, _ in kept])
+            ids = [i for _, i in kept]
             norms = np.linalg.norm(matrix, axis=1, keepdims=True)
             norms[norms == 0] = 1.0
             matrix = matrix / norms
@@ -271,6 +333,62 @@ class LocalVectorStore:
             "本地检索 query=%r 命中=%s 耗时=%.3fs", query[:30], len(top), time.perf_counter() - started
         )
         return top
+
+    def search_vector(
+        self,
+        query_vector: Sequence[float],
+        *,
+        limit: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """纯向量检索（余弦相似度），供 LlamaIndex 混合检索的向量路使用。
+
+        与 `search()` 的区别：不做关键词加权混合，分数就是余弦相似度。
+        """
+        if not query_vector:
+            return []
+        matrix, ids = self._load_matrix()
+        if matrix is None or not ids:
+            return []
+        vector = np.asarray(query_vector, dtype=np.float32)
+        if vector.shape[0] != matrix.shape[1]:
+            logger.warning(
+                "查询向量维度 %s 与库里 %s 不一致，向量检索跳过", vector.shape[0], matrix.shape[1]
+            )
+            return []
+        norm = float(np.linalg.norm(vector)) or 1.0
+        similarity = matrix @ (vector / norm)
+        score_by_id = {chunk_id: float(score) for chunk_id, score in zip(ids, similarity.tolist())}
+        if not score_by_id:
+            return []
+
+        with self._lock, self._connect() as connection:
+            placeholders = ",".join("?" for _ in score_by_id)
+            rows = connection.execute(
+                "SELECT id, doc_id, title, source, content, metadata FROM rag_chunks "
+                f"WHERE id IN ({placeholders})",
+                list(score_by_id.keys()),
+            ).fetchall()
+
+        results: List[Dict[str, Any]] = []
+        for row in rows:
+            try:
+                metadata = json.loads(row["metadata"] or "{}")
+            except (TypeError, ValueError):
+                metadata = {}
+            results.append(
+                {
+                    "chunk_id": str(row["id"]),
+                    "doc_id": str(row["doc_id"] or ""),
+                    "title": str(row["title"] or ""),
+                    "source": str(row["source"] or ""),
+                    "content": str(row["content"] or ""),
+                    "metadata": metadata if isinstance(metadata, dict) else {},
+                    "score": round(score_by_id[str(row["id"])], 4),
+                    "mode": "vector",
+                }
+            )
+        results.sort(key=lambda item: item["score"], reverse=True)
+        return results[: max(1, limit)]
 
 
 __all__ = ["LocalVectorStore", "keyword_score", "tokenize"]
