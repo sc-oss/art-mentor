@@ -133,14 +133,6 @@ class RAGSystem:
             self.backend = "milvus" if self._milvus is not None else "local"
         if self.backend == "local":
             self._local = LocalVectorStore(config.vector_dir / "rag.sqlite3")
-        # 把「已有向量库的维度」告诉 embedding 客户端，用于回退时校验维度一致
-        if self._local is not None and isinstance(self.embeddings, FallbackEmbeddingClient):
-            try:
-                stored_dim = int(self._local.count().get("dim") or 0)
-                if stored_dim:
-                    self.embeddings.expected_dim = stored_dim
-            except Exception:  # noqa: BLE001
-                pass
         logger.info(
             "RAG 后端=%s collection=%s 向量模型=%s",
             self.backend,
@@ -231,9 +223,12 @@ class RAGSystem:
     ) -> List[Dict[str, Any]]:
         """检索本地知识库，返回统一结构的记录列表。
 
-        `year` / `batch` / `province` / `category` 为元数据过滤：
-        用于保证「主年」不被参考年混入（如 2026 vs 2024/2025），
-        以及为多省份数据做隔离。
+        `year` / `batch` / `province` / `category` 为**宽松**元数据过滤：
+          * province：文档缺省或标「全国/通用」视为通用，始终保留；否则需精确匹配；
+          * category：文档缺 `art_category` 视为通用，保留；否则需精确匹配；
+          * year：仅对 `source_type == "official"`（官方逐年数据）生效，
+            通用方法/政策文档（seed 等）不按年过滤；官方文档缺年份则保留。
+        用于保证「主年」不被参考年混入，同时不误伤通用知识文档。
 
         `use_embedding=False` 时跳过向量化，走纯关键词检索：
         适合闲聊等对精度要求不高、又不想等待向量化服务（可能慢/不可用）的场景。
@@ -242,21 +237,42 @@ class RAGSystem:
         if not query:
             return []
         limit = max(1, int(k or self.config.rag_top_k))
+        filters_active = any(v is not None for v in (year, batch, province, category))
+        # 有过滤时先多取候选，过滤后再截断，避免「先取 top-k 再过滤」导致结果过少
+        fetch_limit = limit * 3 if filters_active else limit
         if use_embedding and self.backend == "milvus" and self._milvus is not None:
-            records = self._search_milvus(query, limit)
+            records = self._search_milvus(query, fetch_limit)
         else:
-            records = self._search_local(query, limit, use_embedding=use_embedding)
-        if any(v is not None for v in (year, batch, province, category)):
+            records = self._search_local(query, fetch_limit, use_embedding=use_embedding)
+        if filters_active:
             def _md(r: Dict[str, Any]) -> Dict[str, Any]:
                 return r.get("metadata") or {}
 
-            records = [
-                r for r in records
-                if (year is None or str(_md(r).get("year", "")) == str(year))
-                and (batch is None or _md(r).get("batch", "") == batch)
-                and (province is None or _md(r).get("province", "") == province)
-                and (category is None or _md(r).get("art_category", "") == category)
-            ]
+            def _keep(r: Dict[str, Any]) -> bool:
+                md = _md(r)
+                # province：缺省或「全国/通用」→ 保留；否则精确匹配
+                p = md.get("province")
+                if province is not None and p not in (None, "", "全国", "通用"):
+                    if p != province:
+                        return False
+                # category：缺省 → 保留；否则按 art_category 精确匹配
+                c = md.get("art_category")
+                if category is not None and c not in (None, ""):
+                    if c != category:
+                        return False
+                # year：只对官方逐年数据生效，通用文档不按年过滤
+                if year is not None and md.get("source_type") == "official":
+                    y = md.get("year")
+                    if y not in (None, "") and str(y) != str(year):
+                        return False
+                # batch：缺省 → 保留；否则精确匹配
+                b = md.get("batch")
+                if batch is not None and b not in (None, ""):
+                    if b != batch:
+                        return False
+                return True
+
+            records = [r for r in records if _keep(r)][:limit]
         return records
 
     def _search_milvus(self, query: str, limit: int) -> List[Dict[str, Any]]:
@@ -436,6 +452,11 @@ class RAGSystem:
         removed = 0
         if self._local is not None:
             removed += self._local.reset()
+        # 清空 embedding 客户端已学的维度，重建时可换成不同维度的模型
+        if isinstance(self.embeddings, FallbackEmbeddingClient):
+            self.embeddings.reset_dim()
+        self._embedding_ok = None
+        self._embedding_checked_at = 0.0
         if self.backend == "milvus" and self._milvus is not None:
             try:
                 self._milvus.drop()  # type: ignore[union-attr]

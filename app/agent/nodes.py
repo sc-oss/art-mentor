@@ -25,7 +25,7 @@ from langchain_core.runnables import RunnableConfig
 from .config import AppConfig
 from .llm import LLMError, build_chat_model, invoke_text, task_prompt
 from .rag import RAGSystem
-from .scores import CATEGORY_MAJORS, query_admission_scores
+from .scores import CATEGORY_MAJORS, get_primary_year, query_admission_scores
 from .state import VolunteerState, merge_unique
 from .tools import (
     default_search_plan,
@@ -274,6 +274,33 @@ class VolunteerNodes:
         except Exception as exc:  # noqa: BLE001
             logger.warning("记忆上下文构建失败：%s", exc)
             return str(state.get("memory_context") or "")
+
+    def _rag_filter_kwargs(self, state: VolunteerState) -> Dict[str, Any]:
+        """从画像与问题里提取 RAG 元数据过滤条件。
+
+        省份/科类来自画像；年份优先取用户明确提到的年份，否则取数据主年。
+        语义是「宽松过滤」（见 RAGSystem.search）：通用文档（无该字段或标「全国」）
+        不受影响，只过滤掉确实属于其他省份/科类/年份的官方数据。
+        """
+        profile = state.get("profile") or {}
+        query = str(state.get("query") or "")
+        province = str(profile.get("province") or "").strip() or None
+        category = str(profile.get("category") or "").strip() or None
+        year: Optional[int] = None
+        match = re.search(r"(20\d{2})\s*年?", query)
+        if match:
+            try:
+                year = int(match.group(1))
+            except ValueError:
+                year = None
+        if year is None:
+            try:
+                db = self.config.scores_db_file if hasattr(self.config, "scores_db_file") else None
+                year = get_primary_year(db_path=db)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("读取主年失败，RAG 检索不按年过滤：%s", exc)
+                year = None
+        return {"province": province, "category": category, "year": year}
 
     # ================================================================== 1. 意图
     def intent(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
@@ -575,7 +602,8 @@ class VolunteerNodes:
 
         for q_index, item in enumerate(queries, start=1):
             text = str(item.get("query") or "")
-            records, search_stats = knowledge_base_search(text, self.config, rag=self.rag)
+            filters = self._rag_filter_kwargs(state)
+            records, search_stats = knowledge_base_search(text, self.config, rag=self.rag, **filters)
             total_hits += int(search_stats.get("hits") or 0)
             trace.append({"query": text, "reason": item.get("reason", ""), **search_stats})
             if not records:

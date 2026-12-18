@@ -14,10 +14,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence
+from urllib.parse import urlparse
 
 import httpx
 
@@ -25,6 +27,22 @@ logger = logging.getLogger("art_mentor.rag.embeddings")
 
 DASHSCOPE_EMBED_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/embeddings"
 DEFAULT_BATCH_SIZE = 10
+
+
+def _bypass_proxy_for(base_url: str) -> bool:
+    """内网/本机地址的请求应绕过 HTTP(S)_PROXY 代理，否则会绕一圈变慢。"""
+    host = ""
+    try:
+        host = (urlparse(base_url).hostname or "").lower()
+    except ValueError:
+        return False
+    if host in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        return False
 
 
 def normalize_embedding_url(base_url: str) -> str:
@@ -69,6 +87,8 @@ class EmbeddingClient:
         self.batch_size = max(1, batch_size)
         self.base_url = normalize_embedding_url(base_url)
         self.dimensions = int(dimensions) if dimensions else None
+        # 本机/内网地址不走 HTTP 代理；公网地址（如 DashScope）仍可走代理
+        self._trust_env = not _bypass_proxy_for(self.base_url)
         self._dim: Optional[int] = None
         self._cache: Dict[str, List[float]] = {}
         self._last_error: str = ""
@@ -128,7 +148,7 @@ class EmbeddingClient:
             payload["dimensions"] = self.dimensions
         started = time.perf_counter()
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with httpx.Client(timeout=self.timeout, trust_env=self._trust_env) as client:
                 response = client.post(self.base_url, headers=headers, json=payload)
         except Exception as exc:  # noqa: BLE001
             self._last_error = f"{type(exc).__name__}: {exc}"
@@ -248,6 +268,12 @@ class FallbackEmbeddingClient:
     def _mark_primary_down(self) -> None:
         if self.fallback is not None and self.fallback.configured:
             self._primary_down_until = time.time() + self.primary_down_seconds
+
+    def reset_dim(self) -> None:
+        """清空已记录的维度与期望维度（重建向量库、更换模型时调用）。"""
+        with self._lock:
+            self._dim = None
+            self.expected_dim = None
 
     # ------------------------------------------------------------------ 对外
     def embed_query(self, text: str) -> List[float]:
