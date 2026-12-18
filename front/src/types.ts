@@ -118,6 +118,9 @@ export interface HistoryMessage {
   role: ChatRole | string
   content: string
   created_at?: string
+  /** 助手消息的推荐卡片（历史回放） */
+  recommendations?: Recommendations
+  summary?: string
 }
 
 export interface ChatHistoryResponse {

@@ -96,6 +96,7 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 不生成「参考资料」，也不展示「链路 / 命中数」**；详细院校在下方「志愿建议 · 共 N 条」的冲/稳/保三档中展示。
 `source_index` 与 `sources` 仍保留在后端状态/接口中，便于调试，但前端消息气泡不再展示。
 历史会话中的旧版长回答在展示时会由 `front/src/utils/legacy.ts` 自动清理：去掉「参考资料」、「下一步要补充的信息」、审计提示与「暂不推荐」等旧段落，推荐卡片仍保留。
+助手消息的推荐卡片通过 `message_artifacts` 表（按回答内容哈希关联）持久化，`runtime.history()` 回放时挂回 `recommendations` 字段，刷新页面仍能显示冲/稳/保卡片。
 
 ---
 
@@ -158,7 +159,7 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | --- | --- |
 | [memory/manager.py](../app/agent/memory/manager.py) | `MemoryManager` 门面（上层只认它） |
 | [memory/base.py](../app/agent/memory/base.py) | `MemoryType` / `MemoryEntry` / `BaseMemory` 抽象 |
-| [memory/sqlite_store.py](../app/agent/memory/sqlite_store.py) | 本地兜底存储（4 张表） |
+| [memory/sqlite_store.py](../app/agent/memory/sqlite_store.py) | 本地兜底存储（short_term_messages / short_term_summaries / memory_entries / user_profiles / message_artifacts） |
 | [memory/backends.py](../app/agent/memory/backends.py) | Redis 短期 / Postgres 长期（连不上就降级） |
 
 ### 前端

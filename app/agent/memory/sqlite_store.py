@@ -255,6 +255,17 @@ class SQLiteStore(BaseMemory):
                         updated_at  TEXT NOT NULL,
                         PRIMARY KEY (tenant_id, user_id)
                     );
+
+                    -- 助手消息的附件（如推荐卡片数据）：以回答内容哈希关联，供历史回放
+                    CREATE TABLE IF NOT EXISTS message_artifacts (
+                        tenant_id    TEXT NOT NULL,
+                        user_id      TEXT NOT NULL,
+                        thread_id    TEXT NOT NULL,
+                        content_hash TEXT NOT NULL,
+                        payload      TEXT NOT NULL,
+                        created_at   TEXT NOT NULL,
+                        PRIMARY KEY (tenant_id, user_id, thread_id, content_hash)
+                    );
                     """
                 )
         except sqlite3.Error as exc:  # pragma: no cover - 磁盘/权限异常
@@ -434,6 +445,65 @@ class SQLiteStore(BaseMemory):
             }
             for row in reversed(rows)
         ]
+
+    def save_message_artifact(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        thread_id: str,
+        content_hash: str,
+        payload: Dict[str, Any],
+    ) -> None:
+        """保存助手消息的附加数据（如冲/稳/保推荐卡片），以内容哈希关联。"""
+        try:
+            with self._write_lock, self._connect() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO message_artifacts
+                        (tenant_id, user_id, thread_id, content_hash, payload, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, user_id, thread_id, content_hash)
+                    DO UPDATE SET payload = excluded.payload
+                    """,
+                    (
+                        tenant_id,
+                        user_id,
+                        thread_id,
+                        content_hash,
+                        json_dumps(payload),
+                        now_iso(),
+                    ),
+                )
+        except sqlite3.Error as exc:  # pragma: no cover
+            logger.warning("SQLite 写入消息附件失败：%s", exc)
+
+    def get_message_artifacts(
+        self,
+        *,
+        tenant_id: str,
+        user_id: str,
+        thread_id: str,
+    ) -> Dict[str, Dict[str, Any]]:
+        """读取某线程的消息附件：content_hash -> payload。"""
+        try:
+            with self._connect() as connection:
+                rows = connection.execute(
+                    """
+                    SELECT content_hash, payload FROM message_artifacts
+                    WHERE tenant_id = ? AND user_id = ? AND thread_id = ?
+                    """,
+                    (tenant_id, user_id, thread_id),
+                ).fetchall()
+        except sqlite3.Error as exc:  # pragma: no cover
+            logger.warning("SQLite 读取消息附件失败：%s", exc)
+            return {}
+        artifacts: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            payload = json_loads(row["payload"], {})
+            if isinstance(payload, dict):
+                artifacts[str(row["content_hash"])] = payload
+        return artifacts
 
     def set_summary(
         self,

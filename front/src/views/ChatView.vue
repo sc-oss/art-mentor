@@ -210,6 +210,12 @@ async function loadHistory() {
         role: item.role === 'user' ? 'user' : 'assistant',
         content: item.content ?? '',
         createdAt: item.created_at || nowIso(),
+        ...(item.role === 'assistant' &&
+        item.recommendations &&
+        Object.keys(item.recommendations).length > 0
+          ? { recommendations: item.recommendations }
+          : {}),
+        ...(item.summary ? { summary: item.summary } : {}),
       }))
     if (restored.length > 0) {
       messages.value = restored

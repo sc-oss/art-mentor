@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 from typing import Any, Callable, Dict, List, Optional
@@ -250,6 +251,20 @@ class AgentRuntime:
                 answer=str(result.get("answer") or ""),
                 profile=result.get("profile") or None,
             )
+            # 推荐卡片等附加数据：正文里不再列出院校，历史回放需要它们才能重新渲染卡片
+            recommendations = result.get("recommendations") or {}
+            if any(recommendations.values()):
+                self.memory.save_message_artifact(
+                    content=str(result.get("answer") or ""),
+                    payload={
+                        "recommendations": recommendations,
+                        "summary": str(result.get("recommendation_summary") or ""),
+                        "route": str(result.get("route") or ""),
+                    },
+                    user_id=user_id,
+                    thread_id=thread_id,
+                    tenant_id=tenant_id,
+                )
         except Exception as exc:  # noqa: BLE001
             logger.warning("写入会话记忆失败：%s", exc)
 
@@ -277,6 +292,31 @@ class AgentRuntime:
                 profile = self.memory.get_user_profile(user_id, tenant_id=tenant_id) or {}
             except Exception as exc:  # noqa: BLE001
                 logger.warning("读取会话历史失败：%s", exc)
+            # 把历史助手消息的推荐卡片等附件挂回去（新版正文不列出院校，靠这里回放）
+            try:
+                artifacts = self.memory.get_message_artifacts(
+                    user_id=user_id, thread_id=thread_id, tenant_id=tenant_id
+                )
+            except Exception as exc:  # noqa: BLE001
+                artifacts = {}
+                logger.warning("读取消息附件失败：%s", exc)
+            if artifacts:
+                for message in messages:
+                    if message.get("role") != "assistant":
+                        continue
+                    digest = hashlib.sha256(
+                        str(message.get("content") or "").encode("utf-8")
+                    ).hexdigest()
+                    artifact = artifacts.get(digest)
+                    if not isinstance(artifact, dict):
+                        continue
+                    recs = artifact.get("recommendations") or {}
+                    if isinstance(recs, dict) and any(
+                        isinstance(items, list) and items for items in recs.values()
+                    ):
+                        message["recommendations"] = recs
+                    if artifact.get("summary"):
+                        message["summary"] = str(artifact.get("summary") or "")
         if not messages and self.checkpointer is not None:
             try:
                 snapshot = self.graph.get_state({"configurable": {"thread_id": thread_id}})

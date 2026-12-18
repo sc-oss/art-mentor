@@ -103,6 +103,9 @@ class HistoryMessage(BaseModel):
     role: str
     content: str
     created_at: str = ""
+    #: 助手消息的推荐卡片（回放用；旧版本历史消息没有该字段）
+    recommendations: Dict[str, Any] = Field(default_factory=dict)
+    summary: str = ""
 
 
 class HistoryResponse(BaseModel):

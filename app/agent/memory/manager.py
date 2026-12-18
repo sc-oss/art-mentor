@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -993,6 +994,48 @@ class MemoryManager:
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("写入对话情景记忆失败：%s", exc)
+
+    # ------------------------------------------------------------------ 消息附件
+    @staticmethod
+    def content_hash(content: str) -> str:
+        return hashlib.sha256(str(content or "").encode("utf-8")).hexdigest()
+
+    def save_message_artifact(
+        self,
+        *,
+        content: str,
+        payload: Dict[str, Any],
+        user_id: str,
+        thread_id: str,
+        tenant_id: Optional[str] = None,
+    ) -> None:
+        """保存助手回答的附加数据（推荐卡片等），按内容哈希关联，供历史回放。"""
+        try:
+            self.sqlite.save_message_artifact(
+                tenant_id=self._tenant(tenant_id),
+                user_id=user_id,
+                thread_id=thread_id,
+                content_hash=self.content_hash(content),
+                payload=payload,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("写入消息附件失败：%s", exc)
+
+    def get_message_artifacts(
+        self,
+        *,
+        user_id: str,
+        thread_id: str,
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """读取线程内全部消息附件：content_hash -> payload。"""
+        try:
+            return self.sqlite.get_message_artifacts(
+                tenant_id=self._tenant(tenant_id), user_id=user_id, thread_id=thread_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取消息附件失败：%s", exc)
+            return {}
 
     # ------------------------------------------------------------------ Prompt 注入
     def build_personalized_prompt_context(
