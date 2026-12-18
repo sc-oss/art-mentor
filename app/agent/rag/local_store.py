@@ -170,6 +170,76 @@ class LocalVectorStore:
         self._version += 1
         return deleted
 
+    def delete_by_doc_id(self, doc_id: str) -> int:
+        """删除某个文档的全部分块。"""
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute("DELETE FROM rag_chunks WHERE doc_id = ?", (str(doc_id),))
+            deleted = cursor.rowcount or 0
+        self._matrix = None
+        self._version += 1
+        return deleted
+
+    def get_document(self, doc_id: str) -> Optional[Dict[str, Any]]:
+        """按 doc_id 取单个文档的聚合信息；不存在返回 None。"""
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT doc_id, title, source, metadata, created_at, "
+                "(embedding IS NOT NULL) AS vectorized FROM rag_chunks WHERE doc_id = ?",
+                (str(doc_id),),
+            ).fetchall()
+        if not rows:
+            return None
+        metadata: Dict[str, Any] = {}
+        for row in rows:
+            try:
+                metadata = json.loads(row["metadata"] or "{}")
+                break
+            except (TypeError, ValueError):
+                continue
+        return {
+            "doc_id": str(rows[0]["doc_id"] or ""),
+            "title": str(rows[0]["title"] or ""),
+            "source": str(rows[0]["source"] or ""),
+            "chunks": len(rows),
+            "vectorized": sum(1 for row in rows if row["vectorized"]),
+            "created_at": min(str(row["created_at"] or "") for row in rows),
+            "metadata": metadata if isinstance(metadata, dict) else {},
+        }
+
+    def list_documents(self) -> List[Dict[str, Any]]:
+        """按 doc_id 聚合文档列表（标题/来源/分块数/向量化数/时间/元数据）。"""
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT doc_id, title, source, metadata, created_at, "
+                "(embedding IS NOT NULL) AS vectorized FROM rag_chunks ORDER BY created_at DESC"
+            ).fetchall()
+        documents: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            doc_id = str(row["doc_id"] or "")
+            document = documents.get(doc_id)
+            if document is None:
+                try:
+                    metadata = json.loads(row["metadata"] or "{}")
+                except (TypeError, ValueError):
+                    metadata = {}
+                document = {
+                    "doc_id": doc_id,
+                    "title": str(row["title"] or ""),
+                    "source": str(row["source"] or ""),
+                    "chunks": 0,
+                    "vectorized": 0,
+                    "created_at": str(row["created_at"] or ""),
+                    "metadata": metadata if isinstance(metadata, dict) else {},
+                }
+                documents[doc_id] = document
+            document["chunks"] += 1
+            if row["vectorized"]:
+                document["vectorized"] += 1
+            created_at = str(row["created_at"] or "")
+            if created_at and (not document["created_at"] or created_at < document["created_at"]):
+                document["created_at"] = created_at
+        return sorted(documents.values(), key=lambda item: item["created_at"], reverse=True)
+
     def reset(self) -> int:
         with self._lock, self._connect() as connection:
             cursor = connection.execute("DELETE FROM rag_chunks")
@@ -184,6 +254,13 @@ class LocalVectorStore:
     def version(self) -> int:
         """数据版本号：写入/删除/重置后自增，供上层判断缓存是否失效。"""
         return self._version
+
+    def get_vectors(self) -> Dict[str, List[float]]:
+        """返回 chunk_id -> 归一化向量 的映射（供重建外部向量库，不重新做 embedding）。"""
+        matrix, ids = self._load_matrix()
+        if matrix is None or not ids:
+            return {}
+        return {chunk_id: row.tolist() for chunk_id, row in zip(ids, matrix)}
 
     def list_chunks(self) -> List[Dict[str, Any]]:
         """返回全部分块（文本 + 元数据，不含向量），供 BM25 等关键词检索使用。"""

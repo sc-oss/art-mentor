@@ -38,6 +38,9 @@ data/sources/
 data/hunan_scores.sqlite
 data/corpus_hunan/
 
+# 管理后台上传的文档（运行期数据，不纳入版本库）
+data/uploads/
+
 # --- 前端 ---
 front/node_modules/
 front/dist/

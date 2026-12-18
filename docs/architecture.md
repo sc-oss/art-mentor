@@ -137,6 +137,20 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 > 向量库切换：`RAG_BACKEND=qdrant` + `QDRANT_URL`（可选 `QDRANT_API_KEY`），collection 复用 `RAG_COLLECTION`；
 > 启动时探测，不可达自动降级为本地 SQLite。文本/BM25 始终存本地 SQLite，Qdrant 只承担向量检索。
 
+### 管理端知识库（上传 / 任务 / 文档）
+| 接口 | 说明 |
+| --- | --- |
+| `POST /api/v1/knowledge/upload` | multipart：单文件 + 必填元数据（title/source_type/year/province/art_category/batch/doc_type）；返回 202 + `job_id` |
+| `GET /api/v1/knowledge/jobs`、`GET /api/v1/knowledge/jobs/{id}` | 任务进度（queued / running / done / failed） |
+| `GET /api/v1/knowledge/documents` | 文档列表（按 doc_id 聚合分块数 / 向量化数 / 元数据） |
+| `DELETE /api/v1/knowledge/documents/{doc_id}` | 删除本地 chunks + Qdrant points + `data/uploads` 下对应文件 |
+
+- 每次上传生成**新的 doc_id**（同名文件不覆盖，永远新建版本）。
+- 归一化 md：`data/uploads/corpus/<doc_id>.md`（带 front-matter）；原文件：`data/uploads/raw/<doc_id>.<ext>`。
+- 文件类型 `.md / .markdown / .txt`（UTF-8，≤ 5MB）；元数据全部必填。
+- 灌库由后台**单线程队列**串行执行（避免并发 embedding 压垮 bge-m3），任务状态存内存，重启清空。
+- 服务实现：[knowledge_service.py](../app/backend/service/knowledge_service.py)；路由：[knowledge_router.py](../app/backend/router/knowledge_router.py)。
+
 ### Memory
 | 文件 | 职责 |
 | --- | --- |
@@ -148,9 +162,12 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 ### 前端
 | 文件 | 职责 |
 | --- | --- |
-| [front/src/types.ts](../front/src/types.ts) | **后端契约的 TS 镜像**，含 SSE 事件联合类型、阶段中文名 |
-| [front/src/api/client.ts](../front/src/api/client.ts) | 9 个接口客户端；`streamChat` 手工 SSE 解析（含跨 chunk 缓冲） |
-| [front/src/App.vue](../front/src/App.vue) | 编排：状态、事件分发、持久化、引用联动 |
+| [front/src/types.ts](../front/src/types.ts) | **后端契约的 TS 镜像**，含 SSE 事件联合类型、知识库任务/文档类型 |
+| [front/src/api/client.ts](../front/src/api/client.ts) | 接口客户端（对话 + 知识库上传/任务/文档）；`streamChat` 手工 SSE 解析 |
+| [front/src/router/index.ts](../front/src/router/index.ts) | 路由分层：`/` 用户端对话、`/admin/knowledge` 管理端知识库 |
+| [front/src/App.vue](../front/src/App.vue) | RouterView 壳（页面切换） |
+| [front/src/views/ChatView.vue](../front/src/views/ChatView.vue) | 用户端对话（原 App.vue 全部逻辑）+ 顶栏「管理端」入口 |
+| [front/src/views/KnowledgeView.vue](../front/src/views/KnowledgeView.vue) | 管理端：上传表单、任务轮询、文档列表/删除、检索测试 |
 | [components/PhaseTimeline.vue](../front/src/components/PhaseTimeline.vue) | 8 节点进度条 |
 | [components/RecommendationPanel.vue](../front/src/components/RecommendationPanel.vue) | 冲/稳/保卡片 |
 | [components/SourceList.vue](../front/src/components/SourceList.vue) | 来源列表 + 引用高亮定位 |

@@ -105,7 +105,7 @@ def parse_front_matter(raw: str) -> tuple[Dict[str, Any], str]:
         key, value = key.strip(), value.strip().strip('"').strip("'")
         if not key:
             continue
-        if "," in value and not value.startswith("["):
+        if key in {"tags", "keywords", "aliases"} and "," in value and not value.startswith("["):
             metadata[key] = [item.strip() for item in value.split(",") if item.strip()]
         else:
             metadata[key] = value
@@ -210,24 +210,31 @@ class RAGSystem:
         if self._qdrant_store is None:
             return
         try:
-            from llama_index.core.schema import TextNode
+            from llama_index.core.schema import NodeRelationship, RelatedNodeInfo, TextNode
         except ImportError as exc:
             logger.warning("写入 Qdrant 需要 llama-index-core：%s", exc)
             return
         nodes = []
         for doc, vector in zip(documents, vectors):
+            doc_id = str(doc.get("doc_id") or "")
             metadata = {
-                "doc_id": doc.get("doc_id", ""),
+                "doc_id": doc_id,
                 "title": doc.get("title", ""),
                 "source": doc.get("source", ""),
                 **(doc.get("metadata") or {}),
             }
+            # 关键：设置 SOURCE 关系，否则 LlamaIndex 写入 Qdrant 时会把 payload 的 doc_id
+            # 覆盖成 "None"（ref_doc_id 为空），导致按文档过滤/删除失效。
+            relationships = (
+                {NodeRelationship.SOURCE: RelatedNodeInfo(node_id=doc_id)} if doc_id else None
+            )
             nodes.append(
                 TextNode(
                     text=str(doc.get("content", "")),
                     id_=str(doc.get("chunk_id") or ""),
                     metadata=metadata,
                     embedding=list(vector),
+                    relationships=relationships,
                 )
             )
         try:
@@ -235,6 +242,84 @@ class RAGSystem:
             logger.info("已写入 Qdrant：%s 个分块", len(nodes))
         except Exception as exc:  # noqa: BLE001
             logger.warning("写入 Qdrant 失败（本地存储不受影响）：%s", exc)
+
+    # ------------------------------------------------------------------ 文档管理
+    def list_documents(self) -> List[Dict[str, Any]]:
+        """文档列表（本地 SQLite 聚合；chunks 文本始终存本地）。"""
+        return self._local.list_documents()
+
+    def delete_document(self, doc_id: str) -> Dict[str, Any]:
+        """按 doc_id 删除文档：本地 chunks + Qdrant points。
+
+        一致性策略：Qdrant 删除失败则不删本地（避免向量路继续返回已删文档）。
+        """
+        doc_id = str(doc_id or "").strip()
+        document = self._local.get_document(doc_id)
+        if document is None:
+            return {"found": False, "doc_id": doc_id, "chunks": 0, "qdrant_deleted": False}
+        qdrant_deleted = False
+        if self._qdrant_client is not None:
+            try:
+                from qdrant_client.http import models as qmodels
+
+                self._qdrant_client.delete(
+                    collection_name=self.config.rag_collection,
+                    points_selector=qmodels.Filter(
+                        must=[
+                            qmodels.FieldCondition(
+                                key="doc_id", match=qmodels.MatchValue(value=doc_id)
+                            )
+                        ]
+                    ),
+                )
+                qdrant_deleted = True
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self._qdrant_store.delete(ref_doc_id=doc_id)
+                    qdrant_deleted = True
+                except Exception as exc2:  # noqa: BLE001
+                    logger.error("删除 Qdrant 中文档 %s 失败：%s / %s", doc_id, exc, exc2)
+                    return {
+                        "found": True,
+                        "doc_id": doc_id,
+                        "chunks": 0,
+                        "qdrant_deleted": False,
+                        "error": f"Qdrant 删除失败：{exc2}",
+                    }
+        chunks = self._local.delete_by_doc_id(doc_id)
+        return {
+            "found": True,
+            "doc_id": doc_id,
+            "title": document.get("title", ""),
+            "source": document.get("source", ""),
+            "chunks": chunks,
+            "qdrant_deleted": qdrant_deleted,
+        }
+
+    def rebuild_qdrant_from_local(self) -> Dict[str, Any]:
+        """用本地已存向量重建 Qdrant（不重新调用 embedding）。
+
+        用途：切换/修复 Qdrant 后端、修复 payload 结构等。
+        注意：本地 SQLite 必须有向量；若本地无向量请改走完整 `--rebuild`。
+        """
+        if self._qdrant_client is None:
+            return {"ok": False, "points": 0, "error": "Qdrant 未启用"}
+        chunks = self._local.list_chunks()
+        vectors = self._local.get_vectors()
+        documents = [chunk for chunk in chunks if chunk["chunk_id"] in vectors]
+        if not documents:
+            return {"ok": False, "points": 0, "error": "本地向量库为空（或没有向量）"}
+        try:
+            self._qdrant_client.delete_collection(self.config.rag_collection)
+        except Exception:  # noqa: BLE001 —— collection 可能本来就不存在
+            pass
+        self._rebuild_qdrant_objects()
+        try:
+            self._upsert_qdrant(documents, [vectors[chunk["chunk_id"]] for chunk in documents])
+        except Exception as exc:  # noqa: BLE001
+            logger.error("重建 Qdrant 失败：%s", exc)
+            return {"ok": False, "points": 0, "error": str(exc)}
+        return {"ok": True, "points": len(documents)}
 
     # ------------------------------------------------------------------ 向量化
     def _probe_embedding(self, *, ttl: float = 300.0) -> bool:

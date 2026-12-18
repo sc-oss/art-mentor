@@ -145,11 +145,17 @@ class HealthResponse(BaseModel):
 # --------------------------------------------------------------------------- #
 class KnowledgeStatsResponse(BaseModel):
     backend: str = "local"
+    engine: str = ""
+    retrieval_mode: str = ""
+    vector_store: str = ""
     collection: str = ""
     documents: int = 0
     chunks: int = 0
     vectorized: int = 0
+    qdrant_points: int = 0
     embedding_model: str = ""
+    store_embedding_model: str = ""
+    embedding_fallback_base_url: str = ""
     dim: int = 0
     embedding_ok: bool = False
     available: bool = True
@@ -184,6 +190,52 @@ class IngestResponse(BaseModel):
     error: str = ""
 
 
+class KnowledgeJobResponse(BaseModel):
+    """上传灌库任务状态（前端轮询）。"""
+
+    job_id: str
+    status: str = "queued"  # queued | running | done | failed
+    stage: str = ""
+    progress: int = 0
+    message: str = ""
+    doc_id: str = ""
+    file_name: str = ""
+    title: str = ""
+    chunks: int = 0
+    error: str = ""
+    warning: str = ""
+    created_at: str = ""
+    started_at: str = ""
+    finished_at: str = ""
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class KnowledgeDocumentItem(BaseModel):
+    doc_id: str
+    title: str = ""
+    source: str = ""
+    chunks: int = 0
+    vectorized: int = 0
+    created_at: str = ""
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class KnowledgeDocumentsResponse(BaseModel):
+    documents: List[KnowledgeDocumentItem] = Field(default_factory=list)
+    total: int = 0
+
+
+class KnowledgeDeleteResponse(BaseModel):
+    found: bool = True
+    doc_id: str = ""
+    title: str = ""
+    source: str = ""
+    chunks: int = 0
+    qdrant_deleted: bool = False
+    files_deleted: List[str] = Field(default_factory=list)
+    error: str = ""
+
+
 # --------------------------------------------------------------------------- #
 # 元数据
 # --------------------------------------------------------------------------- #
@@ -214,5 +266,9 @@ __all__ = [
     "KnowledgeSearchResult",
     "IngestRequest",
     "IngestResponse",
+    "KnowledgeJobResponse",
+    "KnowledgeDocumentItem",
+    "KnowledgeDocumentsResponse",
+    "KnowledgeDeleteResponse",
     "MetaOptionsResponse",
 ]

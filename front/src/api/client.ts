@@ -10,6 +10,9 @@ import type {
   ChatRequest,
   ChatRunResponse,
   HealthResponse,
+  KnowledgeDeleteResponse,
+  KnowledgeDocumentsResponse,
+  KnowledgeJob,
   KnowledgeSearchResponse,
   KnowledgeStats,
   MetaOptions,
@@ -320,6 +323,66 @@ export function searchKnowledge(
 ): Promise<KnowledgeSearchResponse> {
   const params = new URLSearchParams({ q, k: String(k) })
   return getJson<KnowledgeSearchResponse>(`/api/v1/knowledge/search?${params.toString()}`, signal)
+}
+
+/* ------------------------------------------------------------------ */
+/* 8b. 管理端：上传灌库 / 任务 / 文档                                   */
+/* ------------------------------------------------------------------ */
+
+/** 上传文档（multipart/form-data）：不要手动设置 Content-Type，交给浏览器带 boundary。 */
+export async function uploadKnowledge(
+  formData: FormData,
+  signal?: AbortSignal,
+): Promise<KnowledgeJob> {
+  const response = await fetch(`${API_BASE}/api/v1/knowledge/upload`, {
+    method: 'POST',
+    headers: { Accept: 'application/json' },
+    body: formData,
+    signal,
+  })
+  if (!response.ok) {
+    throw new ApiError(await readError(response), response.status)
+  }
+  return (await response.json()) as KnowledgeJob
+}
+
+export function fetchKnowledgeJobs(
+  limit = 20,
+  signal?: AbortSignal,
+): Promise<KnowledgeJob[]> {
+  const params = new URLSearchParams({ limit: String(limit) })
+  return getJson<KnowledgeJob[]>(`/api/v1/knowledge/jobs?${params.toString()}`, signal)
+}
+
+export function fetchKnowledgeJob(jobId: string, signal?: AbortSignal): Promise<KnowledgeJob> {
+  return getJson<KnowledgeJob>(
+    `/api/v1/knowledge/jobs/${encodeURIComponent(jobId)}`,
+    signal,
+  )
+}
+
+export function fetchKnowledgeDocuments(
+  signal?: AbortSignal,
+): Promise<KnowledgeDocumentsResponse> {
+  return getJson<KnowledgeDocumentsResponse>('/api/v1/knowledge/documents', signal)
+}
+
+export async function deleteKnowledgeDocument(
+  docId: string,
+  signal?: AbortSignal,
+): Promise<KnowledgeDeleteResponse> {
+  const response = await fetch(
+    `${API_BASE}/api/v1/knowledge/documents/${encodeURIComponent(docId)}`,
+    {
+      method: 'DELETE',
+      headers: { Accept: 'application/json' },
+      signal,
+    },
+  )
+  if (!response.ok) {
+    throw new ApiError(await readError(response), response.status)
+  }
+  return (await response.json()) as KnowledgeDeleteResponse
 }
 
 /* ------------------------------------------------------------------ */

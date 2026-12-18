@@ -139,12 +139,21 @@ export interface ResetThreadResponse {
 
 export interface KnowledgeStats {
   backend: string
+  engine?: string
+  retrieval_mode?: string
+  vector_store?: string
   collection: string
   documents: number
   chunks: number
+  vectorized?: number
+  qdrant_points?: number
   embedding_model: string
+  store_embedding_model?: string
+  embedding_fallback_base_url?: string
   dim: number
+  embedding_ok?: boolean
   available: boolean
+  last_error?: string
 }
 
 export interface KnowledgeSearchResult {
@@ -159,6 +168,50 @@ export interface KnowledgeSearchResult {
 export interface KnowledgeSearchResponse {
   query: string
   results: KnowledgeSearchResult[]
+}
+
+export interface KnowledgeJob {
+  job_id: string
+  status: 'queued' | 'running' | 'done' | 'failed' | string
+  stage: string
+  progress: number
+  message: string
+  doc_id: string
+  file_name: string
+  title: string
+  chunks: number
+  error: string
+  warning: string
+  created_at: string
+  started_at: string
+  finished_at: string
+  metadata: Record<string, unknown>
+}
+
+export interface KnowledgeDocumentItem {
+  doc_id: string
+  title: string
+  source: string
+  chunks: number
+  vectorized: number
+  created_at: string
+  metadata: Record<string, unknown>
+}
+
+export interface KnowledgeDocumentsResponse {
+  documents: KnowledgeDocumentItem[]
+  total: number
+}
+
+export interface KnowledgeDeleteResponse {
+  found: boolean
+  doc_id: string
+  title: string
+  source: string
+  chunks: number
+  qdrant_deleted: boolean
+  files_deleted: string[]
+  error: string
 }
 
 /* ------------------------------------------------------------------ */
