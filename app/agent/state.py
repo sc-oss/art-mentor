@@ -65,6 +65,8 @@ class VolunteerState(TypedDict, total=False):
     audit_flags: List[Dict[str, Any]]
     recommendations: Dict[str, List[Dict[str, Any]]]
     recommendation_summary: str
+    recommendation_source: str  # structured | llm
+    eligibility: Dict[str, Any]
     needs_more: bool
     gaps: List[str]
     supplementary_queries: List[Dict[str, Any]]
@@ -133,6 +135,8 @@ def create_initial_state(
         "audit_flags": [],
         "recommendations": {"chong": [], "wen": [], "bao": []},
         "recommendation_summary": "",
+        "recommendation_source": "",
+        "eligibility": {},
         "needs_more": False,
         "gaps": [],
         "supplementary_queries": [],

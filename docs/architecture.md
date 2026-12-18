@@ -67,7 +67,7 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | `profile` | `nodes.profile` | 左栏画像 + 追问 |
 | `sources` | `nodes.web_search` / `local_rag` | `SourceList` |
 | `recommendation` | `nodes.recommend` | `RecommendationPanel`（冲稳保） |
-| `final` | ChatService（线程结束时） | 正文气泡 + 引用上标 |
+| `final` | ChatService（线程结束时） | 正文气泡 + 推荐面板 |
 | `error` | 任意异常 | 错误提示（**HTTP 仍是 200**） |
 | `done` | ChatService | 收尾、复位 loading |
 
@@ -87,13 +87,14 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | `web_search` | search_plan | 博查检索 → 结构化证据（可信度分级） | `web_evidence` `retrieval_stats` `web_search_trace` | 空结果继续跑 |
 | `local_rag` | search_plan | 本地知识库检索 → 结构化证据 | `local_evidence` `retrieval_stats` `local_rag_trace` | 向量不可用退关键词检索 |
 | `fuse` | 两路证据 | 去重、交叉验证、冲突审计、建 source_index | `evidence_pool` `source_index` `audit_flags` `gaps` | 无证据时返回固定缺口提示 |
-| `recommend` | 证据池+画像 | 产出冲/稳/保三档结构化建议 | `recommendations` `recommendation_summary` `needs_more` | 无证据→给"需补充信息"文案 |
+| `recommend` | 证据池+画像 | 产出冲/稳/保三档结构化建议 | `recommendations` `recommendation_summary` `recommendation_source` `eligibility` `needs_more` | 无证据→给"需补充信息"文案 |
 | `reflect` | gaps | 针对缺口生成补充检索计划 | `supplementary_queries` `iteration+1` | 用规则计划补位 |
-| `finalize` | 全部 | 写 Markdown 正文 + 引用校验 + 参考资料 | `answer` | `_fallback_answer()` 用结构化数据拼 |
+| `finalize` | 画像+推荐 | 拼精简答复：成绩分析 + 志愿建议概览（不再调用 LLM 复述证据） | `answer` | 结构化数据兜底，始终可用 |
 
-**引用编号规则**：`WEB{轮次}_{查询序号}-{结果序号}`，如 `WEB2_1-3` 表示第 2 轮第 1 条查询的第 3 条结果；
-本地是 `LOC`。`finalize` 会用 `source_index` 校验合法性，**非法引用直接删除**，
-并在文末自动追加"参考资料"区（按正文引用顺序）。
+**最终答复口径**（2026-12 调整）：回答只保留「成绩分析」（综合分/折算口径、文化/统考、资格线）与
+「志愿建议」概览（冲/稳/保数量与参考投档线区间），**不包含本地知识库内容，不带 `[WEB]/[LOC]` 引用，
+不生成「参考资料」，也不展示「链路 / 命中数」**；详细院校在下方「志愿建议 · 共 N 条」的冲/稳/保三档中展示。
+`source_index` 与 `sources` 仍保留在后端状态/接口中，便于调试，但前端消息气泡不再展示。
 
 ---
 
@@ -119,7 +120,7 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | [state.py](../app/agent/state.py) | `VolunteerState` 定义、`create_initial_state`、reducer |
 | [prompts.py](../app/agent/prompts.py) | 9 个 system prompt，首行 `【任务:xxx】` 标签 |
 | [llm.py](../app/agent/llm.py) | 模型工厂（tongyi/openai/mock）、`invoke_text`、JSON 兜底、离线 Mock |
-| [nodes.py](../app/agent/nodes.py) | 10 个节点实现 + 规则意图 + JSON 解析 + 引用校验 |
+| [nodes.py](../app/agent/nodes.py) | 10 个节点实现 + 规则意图 + JSON 解析 + 精简成绩分析 |
 | [graph.py](../app/agent/graph.py) | 节点注册、条件边、并行扇出/汇聚、编译 |
 | [runtime.py](../app/agent/runtime.py) | 运行时装配：记忆/rag/checkpointer/图，对外提供 stream/run/history |
 | [tools.py](../app/agent/tools.py) | 博查搜索、知识库检索、综合分折算、检索计划兜底 |
@@ -170,10 +171,10 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | [front/src/views/KnowledgeView.vue](../front/src/views/KnowledgeView.vue) | 管理端：上传表单、任务轮询、文档列表/删除、检索测试 |
 | [components/PhaseTimeline.vue](../front/src/components/PhaseTimeline.vue) | 8 节点进度条 |
 | [components/RecommendationPanel.vue](../front/src/components/RecommendationPanel.vue) | 冲/稳/保卡片 |
-| [components/SourceList.vue](../front/src/components/SourceList.vue) | 来源列表 + 引用高亮定位 |
+| [components/SourceList.vue](../front/src/components/SourceList.vue) | 来源列表 + 引用高亮（当前不在消息气泡中展示，保留组件备用） |
 | [components/ChatSidebar.vue](../front/src/components/ChatSidebar.vue) | 侧栏：新对话 + 当前会话；**左下角考生画像入口 + 画像编辑弹窗**（移动端抽屉） |
 | [components/Composer.vue](../front/src/components/Composer.vue) | 聊天输入框：自动增高、圆形发送 / 停止按钮 |
-| [utils/markdown.ts](../front/src/utils/markdown.ts) | 轻量 Markdown→HTML（转义防 XSS）+ 引用上标 |
+| [utils/markdown.ts](../front/src/utils/markdown.ts) | 轻量 Markdown→HTML（转义防 XSS） |
 
 ---
 

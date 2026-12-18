@@ -171,7 +171,14 @@ def main(argv: list[str] | None = None) -> int:
         check("产出冲稳保建议", total_recs > 0, f"共 {total_recs} 条")
         check("产出引用来源", bool(result.get("sources")), f"{len(result.get('sources') or [])} 条")
         if args.mock:
-            check("Mock 模式下正文含参考资料", "## 参考资料" in str(result.get("answer") or ""))
+            answer_text = str(result.get("answer") or "")
+            check(
+                "正文含成绩分析且不含引用/参考资料",
+                "### 成绩分析" in answer_text
+                and "## 参考资料" not in answer_text
+                and "[LOC" not in answer_text
+                and "[WEB" not in answer_text,
+            )
 
         chitchat_result, chitchat_events = run_once(
             runtime,

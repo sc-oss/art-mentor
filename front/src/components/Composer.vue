@@ -38,7 +38,8 @@ function resize() {
   const el = textareaRef.value
   if (!el) return
   el.style.height = 'auto'
-  el.style.height = `${Math.min(el.scrollHeight, 200)}px`
+  // +2px 抵消 line-height 取整导致的 1~2px 溢出，避免单行时出现内部滚动条
+  el.style.height = `${Math.min(el.scrollHeight + 2, 200)}px`
 }
 
 /** 供父组件（追问 chips / 起手问题）聚焦输入框 */

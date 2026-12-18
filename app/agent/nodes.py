@@ -95,7 +95,6 @@ def rule_intent(query: str) -> tuple[bool, str, float]:
 # 工具函数
 # --------------------------------------------------------------------------- #
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
-_CITATION_RE = re.compile(r"\[([A-Z]+\d+_\d+-\d+)\]")
 
 
 def extract_json(text: str) -> Optional[Dict[str, Any]]:
@@ -770,6 +769,8 @@ class VolunteerNodes:
             return {
                 "recommendations": recommendations,
                 "recommendation_summary": summary,
+                "recommendation_source": "structured",
+                "eligibility": structured.get("eligibility") or {},
                 "analysis": summary,
                 "gaps": gaps,
                 "follow_up_questions": follow_ups or list(state.get("follow_up_questions") or []),
@@ -845,6 +846,8 @@ class VolunteerNodes:
         return {
             "recommendations": recommendations,
             "recommendation_summary": summary,
+            "recommendation_source": "llm",
+            "eligibility": {},
             "analysis": summary,
             "gaps": gaps,
             "follow_up_questions": follow_ups or list(state.get("follow_up_questions") or []),
@@ -1011,39 +1014,15 @@ class VolunteerNodes:
 
     # ================================================================== 10. 撰写
     def finalize(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
-        """生成给考生看的最终 Markdown，并做引用校验与参考资料收尾。"""
-        self._phase(config, "finalize", "正在撰写填报建议…")
-        profile = state.get("profile") or {}
-        pool = list(state.get("evidence_pool") or [])
-        source_index = list(state.get("source_index") or [])
-        recommendations = state.get("recommendations") or {}
-        summary = str(state.get("recommendation_summary") or "")
-        valid_ids = [str(item.get("source_id")) for item in source_index]
+        """输出精简版最终答复：成绩分析 + 志愿建议概览。
 
-        answer = ""
-        if pool or any(recommendations.values()):
-            payload, raw = self._call(
-                "finalize",
-                f"考生问题：{state.get('query', '')}\n\n"
-                f"考生画像：{json.dumps(profile, ensure_ascii=False)}\n\n"
-                f"总体策略：{summary}\n\n"
-                f"冲稳保建议：{json.dumps(recommendations, ensure_ascii=False)}\n\n"
-                f"证据池：\n{json.dumps(pool, ensure_ascii=False)}\n\n"
-                f"审计提示：{json.dumps(state.get('audit_flags') or [], ensure_ascii=False)}\n\n"
-                f"合法引用 ID（只能使用这些）：{json.dumps(valid_ids, ensure_ascii=False)}\n\n"
-                "请直接输出 Markdown 正文。",
-                temperature=0.4,
-            )
-            answer = raw.strip()
-            if answer.startswith("```"):
-                answer = re.sub(r"^```[a-zA-Z]*\s*", "", answer)
-                answer = re.sub(r"\s*```$", "", answer).strip()
-        if not answer:
-            answer = self._fallback_answer(state)
-
-        answer = self._fix_citations(answer, set(valid_ids))
-        answer = self._ensure_reference_section(answer, source_index)
-
+        设计：
+          * 不再把证据池交给模型逐条复述（此前的长文与下方「志愿建议 · 共 20 条」重复）；
+          * 不包含本地知识库内容、不带 [LOC]/[WEB] 引用、不生成「参考资料」；
+          * 详细院校见前端「志愿建议」的冲 / 稳 / 保三档结构。
+        """
+        self._phase(config, "finalize", "正在整理成绩分析与志愿建议…")
+        answer = self._compose_answer(state)
         return {
             "answer": answer,
             "answer_markdown": answer,
@@ -1137,80 +1116,109 @@ class VolunteerNodes:
         }
 
     @staticmethod
-    def _fix_citations(answer: str, valid_ids: set[str]) -> str:
-        """删除非法引用 ID（模型偶尔会编造），保留合法引用。"""
-
-        def _replace(match: re.Match[str]) -> str:
-            return match.group(0) if match.group(1) in valid_ids else ""
-
-        return _CITATION_RE.sub(_replace, answer)
+    def _fmt_score(value: Any) -> str:
+        if value in (None, ""):
+            return "—"
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return str(value)
+        if number.is_integer():
+            return str(int(number))
+        return f"{number:.1f}".rstrip("0").rstrip(".")
 
     @staticmethod
-    def _ensure_reference_section(answer: str, source_index: Sequence[Dict[str, Any]]) -> str:
-        """按正文引用顺序追加「参考资料」小节。"""
-        if not source_index:
-            return answer
-        by_id = {str(item.get("source_id")): item for item in source_index}
-        cited: List[str] = []
-        for match in _CITATION_RE.finditer(answer):
-            source_id = match.group(1)
-            if source_id in by_id and source_id not in cited:
-                cited.append(source_id)
-        target_ids = cited or [str(item.get("source_id")) for item in source_index][:8]
-        if not target_ids:
-            return answer
-        lines = ["", "## 参考资料", ""]
-        for index, source_id in enumerate(target_ids, start=1):
-            item = by_id.get(source_id)
-            if not item:
-                continue
-            location = item.get("url") or item.get("domain") or ""
-            title = item.get("title") or source_id
-            kind = "联网" if item.get("source_type") == "web" else "本地知识库"
-            lines.append(f"{index}. [{source_id}] {title}（{kind}{'｜' + location if location else ''}）")
-        if len(lines) <= 3:
-            return answer
-        if "## 参考资料" in answer:
-            return answer
-        return answer.rstrip() + "\n" + "\n".join(lines)
+    def _bucket_ranges(recommendations: Dict[str, Any]) -> Dict[str, tuple]:
+        """从每条建议的 refer_score 里提取投档线数值，返回各档 min/max。"""
+        ranges: Dict[str, tuple] = {}
+        for key in ("chong", "wen", "bao"):
+            scores: List[float] = []
+            for item in recommendations.get(key) or []:
+                match = re.match(r"\s*(\d+(?:\.\d+)?)", str(item.get("refer_score") or ""))
+                if match:
+                    scores.append(float(match.group(1)))
+            if scores:
+                ranges[key] = (min(scores), max(scores))
+        return ranges
 
-    def _fallback_answer(self, state: VolunteerState) -> str:
-        """模型不可用时的兜底答复：仍然给出结构化结果与合规提示。"""
+    def _compose_answer(self, state: VolunteerState) -> str:
+        """拼给考生看的简短 Markdown：成绩分析 + 志愿建议概览。"""
         profile = state.get("profile") or {}
         recommendations = state.get("recommendations") or {}
         summary = str(state.get("recommendation_summary") or "")
-        sections: List[str] = ["## 结论", "", summary or "已根据现有信息给出初步判断。", ""]
-        labels = {"chong": "冲", "wen": "稳", "bao": "保"}
-        for key in ("chong", "wen", "bao"):
-            items = recommendations.get(key) or []
-            if not items:
-                continue
-            sections.append(f"## {labels[key]}（{len(items)} 条）")
-            sections.append("")
-            for item in items:
-                sections.append(
-                    f"### {item.get('college')} · {item.get('major')}\n"
-                    f"- 批次：{item.get('stage')}\n"
-                    f"- 参考：{item.get('refer_score')}\n"
-                    f"- 概率：{item.get('probability')}\n"
-                    f"- 理由：{item.get('reason')}\n"
-                    f"- 风险：{item.get('risk')}\n"
-                )
-        questions = list(state.get("follow_up_questions") or [])
-        if questions:
-            sections.append("## 还需要你补充")
-            sections.append("")
-            sections.extend(f"- {question}" for question in questions)
-        sections.extend(
+        eligibility = state.get("eligibility") or {}
+        lines: List[str] = ["### 成绩分析", ""]
+
+        estimate = profile.get("comprehensive_estimate") or {}
+        comprehensive = profile.get("comprehensive_score")
+        if comprehensive in (None, "") and estimate and not estimate.get("deprecated"):
+            comprehensive = estimate.get("comprehensive_score")
+        if comprehensive not in (None, ""):
+            formula = str(estimate.get("formula") or estimate.get("label") or "")
+            formula_text = f"（{formula}）" if formula else ""
+            lines.append(f"- 综合分：**{self._fmt_score(comprehensive)} 分**{formula_text}")
+        else:
+            lines.append("- 综合分：暂无该省官方折算结果（可补充文化分与统考分）")
+
+        culture = profile.get("culture_score")
+        province_score = profile.get("province_score")
+        if culture not in (None, "") or province_score not in (None, ""):
+            lines.append(
+                f"- 文化 / 统考：{self._fmt_score(culture)} / {self._fmt_score(province_score)}"
+            )
+        rank = profile.get("province_rank")
+        if rank not in (None, "", 0):
+            lines.append(f"- 全省位次：{rank}")
+
+        if eligibility.get("ok"):
+            status = "已过线" if eligibility.get("eligible") else "未过线"
+            lines.append(
+                f"- 资格线：{eligibility.get('year')} 年 {eligibility.get('category')} "
+                f"{eligibility.get('batch')} 文化 {self._fmt_score(eligibility.get('culture_line'))} / "
+                f"专业 {self._fmt_score(eligibility.get('major_line'))}，**{status}**"
+            )
+
+        counts = {
+            key: len(recommendations.get(key) or []) for key in ("chong", "wen", "bao")
+        }
+        total = sum(counts.values())
+        lines.extend(["", "### 志愿建议", ""])
+        if total:
+            basis = ""
+            year_match = re.search(r"(20\d{2})\s*年投档线", summary)
+            if year_match and state.get("recommendation_source") == "structured":
+                basis = f"基于 {year_match.group(1)} 年投档线（仅主年）分档，"
+            lines.append(
+                f"{basis}共 {total} 条：冲 {counts['chong']} / 稳 {counts['wen']} / 保 {counts['bao']}，"
+                "已按三档展示在下方。"
+            )
+            ranges = self._bucket_ranges(recommendations)
+            if ranges:
+                labels = {"chong": "冲", "wen": "稳", "bao": "保"}
+                parts: List[str] = []
+                for key in ("chong", "wen", "bao"):
+                    if key not in ranges:
+                        continue
+                    low, high = ranges[key]
+                    span = (
+                        f"{self._fmt_score(low)}–{self._fmt_score(high)} 分"
+                        if high > low
+                        else f"{self._fmt_score(low)} 分"
+                    )
+                    parts.append(f"{labels[key]} {span}")
+                lines.append("参考投档线：" + "｜".join(parts) + "。")
+            if state.get("recommendation_source") != "structured" and summary:
+                lines.extend(["", summary])
+        else:
+            note = summary or (eligibility.get("message") if eligibility.get("ok") else "")
+            lines.append(note or "暂无满足条件的冲稳保建议，请补充分数/位次或意向专业后重试。")
+
+        lines.extend(
             [
-                "## 数据与合规提示",
                 "",
-                "以上分数与位次为参考信息，请以省级招生考试机构与院校招生章程公布的当年数据为准；"
-                "本建议基于公开规则与检索证据生成，不构成录取承诺。",
+                "> 分数、位次与投档线仅供参考，请以省级招生考试机构及院校招生章程公布的信息为准；本建议不构成录取承诺。",
             ]
         )
-        if profile:
-            sections.insert(2, f"考生画像：{json.dumps(profile, ensure_ascii=False)}\n")
-        return "\n".join(sections).strip()
+        return "\n".join(lines).strip()
 
 __all__ = ["VolunteerNodes", "NODE_LABELS", "NODE_ORDER", "extract_json", "rule_intent"]

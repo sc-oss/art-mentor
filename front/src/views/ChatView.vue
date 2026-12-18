@@ -8,7 +8,6 @@ import Composer from '@/components/Composer.vue'
 import FollowUpChips from '@/components/FollowUpChips.vue'
 import MessageBubble from '@/components/MessageBubble.vue'
 import PhaseTimeline from '@/components/PhaseTimeline.vue'
-import SourceList from '@/components/SourceList.vue'
 import type {
   ChatHistoryResponse,
   HealthResponse,
@@ -34,7 +33,6 @@ import type { ProfileDraft, SessionDraft } from '@/utils/storage'
 
 const TENANT_ID = 'default_tenant'
 const MAX_ITERATIONS = 2
-const CITE_HIGHLIGHT_MS = 2600
 
 const session = ref<SessionDraft>(loadSession())
 const profileDraft = ref<ProfileDraft>(loadProfileDraft())
@@ -46,7 +44,6 @@ const errorMessage = ref('')
 const health = ref<HealthResponse | null>(null)
 const healthError = ref('')
 const sidebarOpen = ref(false)
-const activeCite = ref('')
 
 const starterPrompts = ref<string[]>([...FALLBACK_OPTIONS.starter_prompts])
 
@@ -60,11 +57,7 @@ const phaseTotal = ref(0)
 const followUps = ref<string[]>([])
 
 let abortController: AbortController | null = null
-let citeTimer: number | null = null
 let messageSeq = 0
-
-/** 每条消息的 SourceList 实例，用于引用点击时滚动 + 高亮 */
-const sourceRefs = new Map<string, InstanceType<typeof SourceList>>()
 
 const messageListRef = ref<HTMLElement | null>(null)
 const composerRef = ref<InstanceType<typeof Composer> | null>(null)
@@ -249,7 +242,6 @@ function handleNewChat() {
   errorMessage.value = ''
   composerText.value = ''
   followUps.value = []
-  activeCite.value = ''
   resetTimeline()
   session.value = { ...session.value, threadId: `t-${Date.now().toString(36)}` }
   persistSession()
@@ -270,7 +262,6 @@ async function handleResetThread() {
   messages.value = []
   errorMessage.value = ''
   followUps.value = []
-  activeCite.value = ''
   resetTimeline()
   session.value = { ...session.value, threadId: `t-${Date.now().toString(36)}` }
   persistSession()
@@ -284,21 +275,6 @@ function usePrompt(text: string) {
 
 function updateDraft(draft: ProfileDraft) {
   profileDraft.value = draft
-}
-
-/** 引用点击 → 定位并高亮对应来源卡片 */
-function handleCiteClick(messageId: string, citeId: string) {
-  activeCite.value = citeId
-  sourceRefs.get(messageId)?.focusSource(citeId)
-  if (citeTimer !== null) window.clearTimeout(citeTimer)
-  citeTimer = window.setTimeout(() => {
-    if (activeCite.value === citeId) activeCite.value = ''
-  }, CITE_HIGHLIGHT_MS)
-}
-
-function bindSourceList(messageId: string, instance: unknown) {
-  if (instance) sourceRefs.set(messageId, instance as InstanceType<typeof SourceList>)
-  else sourceRefs.delete(messageId)
 }
 
 /* ------------------------------------------------------------------ */
@@ -319,7 +295,6 @@ async function send() {
 
   errorMessage.value = ''
   followUps.value = []
-  activeCite.value = ''
   resetTimeline()
   composerText.value = ''
 
@@ -474,7 +449,6 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   stopGeneration()
-  if (citeTimer !== null) window.clearTimeout(citeTimer)
 })
 </script>
 
@@ -553,9 +527,6 @@ onBeforeUnmount(() => {
               v-for="message in messages"
               :key="message.id"
               :message="message"
-              :active-cite="activeCite"
-              :bind-source-list="(instance: unknown) => bindSourceList(message.id, instance)"
-              @cite-click="(citeId: string) => handleCiteClick(message.id, citeId)"
             />
 
             <PhaseTimeline

@@ -6,7 +6,6 @@ import type { RecommendationBucket, RecommendationItem, Recommendations } from '
 
 const props = defineProps<{
   recommendations: Recommendations
-  summary?: string
 }>()
 
 const active = ref<RecommendationBucket>('chong')
@@ -46,7 +45,6 @@ onMounted(() => {
     <div class="rec-head">
       <div>
         <h4>志愿建议 · 共 {{ total }} 条</h4>
-        <p v-if="summary" class="rec-summary">{{ summary }}</p>
       </div>
     </div>
 
