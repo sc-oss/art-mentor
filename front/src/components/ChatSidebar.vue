@@ -4,11 +4,10 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { fetchOptions } from '@/api/client'
 import { FALLBACK_OPTIONS } from '@/types'
 import type { MetaOptions } from '@/types'
-import type { ProfileDraft, SessionDraft } from '@/utils/storage'
+import type { ProfileDraft } from '@/utils/storage'
 
 const props = defineProps<{
   draft: ProfileDraft
-  session: SessionDraft
   streaming: boolean
   /** 移动端抽屉是否展开（桌面端始终显示） */
   open: boolean
@@ -35,8 +34,6 @@ const field =
     const target = event.target as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement
     emit('update:draft', { ...props.draft, [key]: target.value })
   }
-
-const newThreadLabel = computed(() => props.session.threadId || '（未设置）')
 
 /** 画像填写完成度 */
 const filledCount = computed(() => {
@@ -157,11 +154,10 @@ onBeforeUnmount(() => {
 
     <div class="rm-sidebar-body">
       <p class="rm-section-label">当前会话</p>
-      <div class="rm-session-item" :title="newThreadLabel">
+      <div class="rm-session-item">
         <span class="rm-session-dot" aria-hidden="true"></span>
         <span class="rm-session-name">志愿填报会话</span>
       </div>
-      <p class="rm-session-id" :title="newThreadLabel">{{ newThreadLabel }}</p>
       <button
         class="rm-text-btn"
         type="button"
@@ -171,9 +167,6 @@ onBeforeUnmount(() => {
       >
         清空当前会话
       </button>
-      <p class="rm-sidebar-tip">
-        支持粘贴手机 / 输入法的语音转写文本，系统会自动识别省份、分数与意向专业。
-      </p>
     </div>
 
     <!-- 左下角：考生画像入口 -->
@@ -519,16 +512,6 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-.rm-session-id {
-  margin: 6px 2px 0;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .rm-text-btn {
   margin-top: 10px;
   padding: 0;
@@ -549,13 +532,6 @@ onBeforeUnmount(() => {
 .rm-text-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
-}
-
-.rm-sidebar-tip {
-  margin: 18px 2px 0;
-  font-size: 11.5px;
-  line-height: 1.65;
-  color: var(--text-muted);
 }
 
 /* 左下角画像入口 */

@@ -508,7 +508,6 @@ onBeforeUnmount(() => {
 
     <ChatSidebar
       :draft="profileDraft"
-      :session="session"
       :streaming="streaming"
       :open="sidebarOpen"
       @update:draft="updateDraft"
