@@ -17,6 +17,58 @@ interface Section {
   raw: string
 }
 
+export interface SplitDisclaimer {
+  /** 正文（不含合规提示） */
+  content: string
+  /** 合规提示文本（已去掉标题/引用符号，保留 Markdown 加粗等） */
+  disclaimer: string
+  /** 原回答中的小标题，如「数据与合规提示」；没有则为空 */
+  disclaimerTitle: string
+}
+
+/**
+ * 把「数据与合规提示」从正文尾部拆出来：
+ *   * 旧回答：`### 数据与合规提示` 整节；
+ *   * 新回答：结尾的引用块 `> 分数、位次与投档线仅供参考……`。
+ * 这样前端可以把提示渲染到推荐卡片的最下方。
+ */
+export function splitDisclaimer(raw: string): SplitDisclaimer {
+  const text = raw ?? ''
+  if (!text.trim()) return { content: '', disclaimer: '', disclaimerTitle: '' }
+
+  // 1) 旧的「### 数据与合规提示」小节
+  const headingMatch = /(^|\n)#{1,4}\s*(数据与合规提示|合规提示)\s*(?:\n|$)/.exec(text)
+  if (headingMatch) {
+    const headingStart = headingMatch.index + (headingMatch[1] ? headingMatch[1].length : 0)
+    const content = text.slice(0, headingStart).trim()
+    const afterHeading = text.slice(headingMatch.index + headingMatch[0].length)
+    const nextHeading = afterHeading.search(/\n#{1,4}\s/)
+    const disclaimer = (nextHeading >= 0 ? afterHeading.slice(0, nextHeading) : afterHeading).trim()
+    return {
+      content,
+      disclaimer,
+      disclaimerTitle: headingMatch[2] ?? '数据与合规提示',
+    }
+  }
+
+  // 2) 新回答：结尾引用块
+  const quoteMatch = /\n+((?:>[^\n]*(?:\n|$))+)\s*$/.exec(text)
+  if (quoteMatch) {
+    const block = quoteMatch[1] ?? ''
+    if (block.includes('不构成录取承诺') || block.includes('仅供参考')) {
+      const content = text.slice(0, quoteMatch.index).trim()
+      const disclaimer = block
+        .split('\n')
+        .map((line) => line.replace(/^>\s?/, ''))
+        .join('\n')
+        .trim()
+      return { content, disclaimer, disclaimerTitle: '' }
+    }
+  }
+
+  return { content: text, disclaimer: '', disclaimerTitle: '' }
+}
+
 export function isLegacyAnswer(text: string): boolean {
   return LEGACY_MARKERS.some((marker) => text.includes(marker))
 }

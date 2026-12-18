@@ -714,7 +714,7 @@ onBeforeUnmount(() => {
 
 .chat-column {
   width: 100%;
-  max-width: 820px;
+  max-width: 1160px;
   margin: 0 auto;
 }
 
@@ -808,6 +808,11 @@ onBeforeUnmount(() => {
   flex: 0 0 auto;
   padding: 8px 18px calc(10px + env(safe-area-inset-bottom));
   background: var(--surface);
+}
+
+/* 输入区保持较窄的阅读宽度；推荐卡片所在的消息列更宽以横铺三档 */
+.chat-composer-wrap .chat-column {
+  max-width: 880px;
 }
 
 .chat-error {

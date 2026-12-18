@@ -137,17 +137,29 @@ onMounted(() => {
 </template>
 
 <style scoped>
-/* 宽屏：三列总览并排展示，隐藏 Tab 版详情；窄屏：只显示 Tab 版详情 */
-@media (min-width: 780px) {
-  .rec-tabs,
-  .rec-body {
-    display: none;
-  }
+/* 始终横铺：冲/稳/保三列并排展示（不再用 Tab 隐藏）；窄屏改为横向滑动查看 */
+.rec-tabs,
+.rec-body {
+  display: none;
 }
 
-@media (max-width: 779px) {
+.rec-columns {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (max-width: 900px) {
   .rec-columns {
-    display: none;
+    grid-template-columns: none;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(250px, 82vw);
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scroll-snap-type: x proximity;
+    padding-bottom: 6px;
+  }
+
+  .rec-column {
+    scroll-snap-align: start;
   }
 }
 </style>
