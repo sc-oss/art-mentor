@@ -111,7 +111,7 @@ const extensionQuestions = computed(() => {
     pool.push(`${province}${category}还有哪些批次和院校可以报？`)
   }
   const existing = new Set(followUps.value)
-  return pool.filter((question) => !existing.has(question)).slice(0, 6)
+  return pool.filter((question) => !existing.has(question)).slice(0, 3)
 })
 
 /* ------------------------------------------------------------------ */
