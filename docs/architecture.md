@@ -95,6 +95,7 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 「志愿建议」概览（冲/稳/保数量与参考投档线区间），**不包含本地知识库内容，不带 `[WEB]/[LOC]` 引用，
 不生成「参考资料」，也不展示「链路 / 命中数」**；详细院校在下方「志愿建议 · 共 N 条」的冲/稳/保三档中展示。
 `source_index` 与 `sources` 仍保留在后端状态/接口中，便于调试，但前端消息气泡不再展示。
+历史会话中的旧版长回答在展示时会由 `front/src/utils/legacy.ts` 自动清理：去掉「参考资料」、「下一步要补充的信息」、审计提示与「暂不推荐」等旧段落，推荐卡片仍保留。
 
 ---
 
@@ -175,6 +176,7 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | [components/ChatSidebar.vue](../front/src/components/ChatSidebar.vue) | 侧栏：新对话 + 当前会话；**左下角考生画像入口 + 画像编辑弹窗**（移动端抽屉） |
 | [components/Composer.vue](../front/src/components/Composer.vue) | 聊天输入框：自动增高、圆形发送 / 停止按钮 |
 | [utils/markdown.ts](../front/src/utils/markdown.ts) | 轻量 Markdown→HTML（转义防 XSS） |
+| [utils/legacy.ts](../front/src/utils/legacy.ts) | 旧版长回答展示层清理（去审计/参考资料/下一步/暂不推荐旧段落，保留推荐卡片） |
 
 ---
 
