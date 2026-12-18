@@ -161,6 +161,11 @@ class AppConfig:
     dashscope_rerank_url: str = (
         "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
     )
+    #: 向量库后端：local（SQLite+NumPy，默认）| qdrant（外部 Qdrant，不可达自动降级 local）
+    rag_backend: str = "local"
+    qdrant_url: str = ""
+    qdrant_api_key: str = ""
+    qdrant_timeout: int = 5
 
     # --- 联网搜索 ---
     web_search_provider: str = "bocha"  # bocha | offline
@@ -293,6 +298,10 @@ class AppConfig:
                 "DASHSCOPE_RERANK_URL",
                 "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank",
             ),
+            rag_backend=_resolve_str(data, "rag_backend", "RAG_BACKEND", "local").lower(),
+            qdrant_url=_resolve_str(data, "qdrant_url", "QDRANT_URL", ""),
+            qdrant_api_key=_resolve_str(data, "qdrant_api_key", "QDRANT_API_KEY", ""),
+            qdrant_timeout=_resolve_int(data, "qdrant_timeout", "QDRANT_TIMEOUT", 5),
             web_search_provider=_resolve_str(
                 data, "web_search_provider", "WEB_SEARCH_PROVIDER", "bocha"
             ).lower(),

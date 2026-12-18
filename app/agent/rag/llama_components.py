@@ -207,6 +207,34 @@ class VectorRetriever(BaseRetriever):
 # --------------------------------------------------------------------------- #
 # 混合检索（加权 RRF）
 # --------------------------------------------------------------------------- #
+class QdrantVectorRetriever(BaseRetriever):
+    """用 LlamaIndex `VectorStoreIndex(Qdrant)` 做向量检索（Qdrant 后端的向量路）。"""
+
+    _index: Any = PrivateAttr()
+    _top_k: int = PrivateAttr()
+
+    def __init__(self, index: Any, top_k: int = 15) -> None:
+        super().__init__()
+        self._index = index
+        self._top_k = top_k
+
+    def _retrieve(self, query_bundle: QueryBundle) -> List[NodeWithScore]:
+        try:
+            retriever = self._index.as_retriever(similarity_top_k=self._top_k)
+            return retriever.retrieve(query_bundle)
+        except Exception as exc:  # noqa: BLE001 —— Qdrant 异常不应打断检索
+            logger.warning("Qdrant 向量检索失败，跳过向量路：%s", exc)
+            return []
+
+    async def _aretrieve(self, query_bundle: QueryBundle) -> List[NodeWithScore]:
+        return await asyncio.to_thread(self._retrieve, query_bundle)
+
+
+# --------------------------------------------------------------------------- #
+# 混合检索（加权 RRF）
+# --------------------------------------------------------------------------- #
+
+
 class HybridRetriever(BaseRetriever):
     """向量 + BM25 的加权 RRF 混合检索器。"""
 
@@ -296,5 +324,6 @@ __all__ = [
     "BM25Index",
     "BM25Retriever",
     "VectorRetriever",
+    "QdrantVectorRetriever",
     "HybridRetriever",
 ]

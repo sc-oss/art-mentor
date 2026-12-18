@@ -139,7 +139,7 @@ class LocalVectorStore:
                 dim = len(embeddings[index])
             rows.append(
                 (
-                    str(uuid.uuid4()),
+                    str(chunk.get("chunk_id") or uuid.uuid4()),
                     str(chunk.get("doc_id") or ""),
                     str(chunk.get("title") or ""),
                     str(chunk.get("source") or ""),

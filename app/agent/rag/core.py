@@ -2,18 +2,20 @@
 
 检索链路（融合 company_rag 的做法）：
     句子切分（LlamaIndex SentenceSplitter）
-      → 向量检索（LocalVectorStore 余弦相似度，走主备 embedding 链路）
+      → 向量检索（Qdrant 或 LocalVectorStore 余弦相似度，走主备 embedding 链路）
       ∥ BM25 关键词检索（jieba 倒排索引）
       → 加权 RRF 融合（LlamaIndex HybridRetriever）
       → 元数据过滤（year/province/category，宽松语义）
       → 可选 DashScope Rerank
       → 返回统一记录
 
+向量库后端可选：
+  * local  ：默认，SQLite + NumPy（chunks 文本 + 向量），零外部依赖；
+  * qdrant ：`RAG_BACKEND=qdrant` + `QDRANT_URL`，启动时探测，不可达自动降级 local。
+无论哪种后端，chunks 文本始终写入本地 SQLite（BM25 / 关键词兜底 / 元数据过滤都依赖它）。
+
 Embedding 主流程不变：主 bge-m3（本地 Ollama）→ 备 DashScope v3（1024）→ 关键词兜底。
 向量化不可用时自动切换为纯 BM25 关键词检索，不抛异常打断主流程。
-
-存储仍是本地 SQLite（`LocalVectorStore`，chunks 文本 + 可选向量），
-保证「向量化不可用时也能存文本并做关键词检索」，这是纯 VectorStoreIndex 做不到的。
 """
 
 from __future__ import annotations
@@ -22,6 +24,8 @@ import json
 import logging
 import threading
 import time
+import uuid
+import warnings
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
@@ -41,6 +45,7 @@ from .llama_components import (
     BM25Retriever,
     HybridRetriever,
     PlatformEmbedding,
+    QdrantVectorRetriever,
     VectorRetriever,
 )
 from .local_store import LocalVectorStore
@@ -144,13 +149,92 @@ class RAGSystem:
         self._bm25_lock = threading.Lock()
         self._bm25_version = -1
         self._bm25_index: Optional[BM25Index] = None
+        # 可选 Qdrant 后端：连接失败时保持 local（不中断启动）
+        self._qdrant_client: Any = None
+        self._qdrant_store: Any = None
+        self._qdrant_index: Any = None
+        requested_backend = str(getattr(config, "rag_backend", "local") or "local").lower()
+        if requested_backend == "qdrant":
+            self._init_qdrant()
         if force_backend and str(force_backend).lower() == "milvus":
             logger.warning("RAG 已切换为 LlamaIndex 本地引擎，忽略 milvus 后端请求")
         logger.info(
-            "RAG 引擎=LlamaIndex 模式=%s 存储=local 向量模型=%s",
+            "RAG 引擎=LlamaIndex 模式=%s 存储=%s 向量模型=%s",
             self._retrieval_mode,
+            self.backend,
             config.embedding_model,
         )
+
+    # ------------------------------------------------------------------ Qdrant
+    def _init_qdrant(self) -> None:
+        """尝试连接 Qdrant；失败则保持 local 后端（不中断启动）。"""
+        url = str(getattr(self.config, "qdrant_url", "") or "").strip()
+        if not url:
+            logger.warning("RAG_BACKEND=qdrant 但未配置 QDRANT_URL，降级为本地向量库")
+            return
+        try:
+            from llama_index.core import VectorStoreIndex
+            from llama_index.vector_stores.qdrant import QdrantVectorStore
+            from qdrant_client import QdrantClient
+        except ImportError as exc:
+            logger.warning("Qdrant 依赖未安装（%s），降级为本地向量库", exc)
+            return
+        try:
+            with warnings.catch_warnings():
+                # 内网/SSH 隧道场景常用 http + api_key，qdrant-client 会告警但可正常工作
+                warnings.filterwarnings(
+                    "ignore", message="Api key is used with an insecure connection.*"
+                )
+                client = QdrantClient(
+                    url=url,
+                    api_key=str(getattr(self.config, "qdrant_api_key", "") or "") or None,
+                    timeout=int(getattr(self.config, "qdrant_timeout", 5) or 5),
+                )
+            client.get_collections()  # 连通性校验
+            vector_store = QdrantVectorStore(
+                client=client,
+                collection_name=self.config.rag_collection,
+            )
+            index = VectorStoreIndex.from_vector_store(vector_store, embed_model=self.embed_model)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Qdrant 不可用（%s），RAG 降级为本地向量库：%s", url, exc)
+            return
+        self._qdrant_client = client
+        self._qdrant_store = vector_store
+        self._qdrant_index = index
+        self.backend = "qdrant"
+        logger.info("RAG 向量库=Qdrant url=%s collection=%s", url, self.config.rag_collection)
+
+    def _upsert_qdrant(self, documents: Sequence[Dict[str, Any]], vectors: Sequence[Sequence[float]]) -> None:
+        """把已算好向量的分块写入 Qdrant；失败只告警，不影响本地存储。"""
+        if self._qdrant_store is None:
+            return
+        try:
+            from llama_index.core.schema import TextNode
+        except ImportError as exc:
+            logger.warning("写入 Qdrant 需要 llama-index-core：%s", exc)
+            return
+        nodes = []
+        for doc, vector in zip(documents, vectors):
+            metadata = {
+                "doc_id": doc.get("doc_id", ""),
+                "title": doc.get("title", ""),
+                "source": doc.get("source", ""),
+                **(doc.get("metadata") or {}),
+            }
+            nodes.append(
+                TextNode(
+                    text=str(doc.get("content", "")),
+                    id_=str(doc.get("chunk_id") or ""),
+                    metadata=metadata,
+                    embedding=list(vector),
+                )
+            )
+        try:
+            self._qdrant_store.add(nodes)
+            logger.info("已写入 Qdrant：%s 个分块", len(nodes))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("写入 Qdrant 失败（本地存储不受影响）：%s", exc)
 
     # ------------------------------------------------------------------ 向量化
     def _probe_embedding(self, *, ttl: float = 300.0) -> bool:
@@ -254,13 +338,15 @@ class RAGSystem:
         mode = self._retrieval_mode
         if mode not in {"hybrid", "vector", "keyword"}:
             mode = "hybrid"
-        vector: Optional[VectorRetriever] = None
+        vector: Any = None
         if vector_ok and mode in {"hybrid", "vector"}:
-            vector = VectorRetriever(
-                store=self._local,
-                embed_model=self.embed_model,
-                top_k=max(int(getattr(self.config, "rag_similarity_top_k", 15)), fetch_limit),
-            )
+            top_k = max(int(getattr(self.config, "rag_similarity_top_k", 15)), fetch_limit)
+            if self.backend == "qdrant" and self._qdrant_index is not None:
+                vector = QdrantVectorRetriever(self._qdrant_index, top_k=top_k)
+            else:
+                vector = VectorRetriever(
+                    store=self._local, embed_model=self.embed_model, top_k=top_k
+                )
         bm25: Optional[BM25Retriever] = None
         if mode in {"hybrid", "keyword"} or vector is None:
             bm25_index = self._get_bm25_index()
@@ -446,11 +532,17 @@ class RAGSystem:
 
         一次性对所有分块向量化（内部按批），失败则存纯文本（关键词检索仍可用）。
         """
-        documents = [doc for doc in documents if str(doc.get("content") or "").strip()]
+        documents = [dict(doc) for doc in documents if str(doc.get("content") or "").strip()]
         if not documents:
             return {"documents": 0, "chunks": 0}
+        # 预分配 chunk_id：本地 SQLite 与 Qdrant 使用同一 ID，便于对齐/删除
+        for doc in documents:
+            if not doc.get("chunk_id"):
+                doc["chunk_id"] = uuid.uuid4().hex
         vectors = self._embed([str(doc["content"]) for doc in documents])
         written = self._local.add_chunks(documents, vectors)
+        if vectors is not None and written and self._qdrant_store is not None:
+            self._upsert_qdrant(documents, vectors)
         if vectors is not None and written:
             active_model = self._active_embedding_model()
             try:
@@ -548,6 +640,13 @@ class RAGSystem:
 
     def reset(self) -> int:
         removed = self._local.reset()
+        if self._qdrant_client is not None:
+            try:
+                self._qdrant_client.delete_collection(self.config.rag_collection)
+                logger.info("已清空 Qdrant collection=%s", self.config.rag_collection)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("清空 Qdrant collection 失败：%s", exc)
+            self._rebuild_qdrant_objects()
         if isinstance(self.embeddings, FallbackEmbeddingClient):
             self.embeddings.reset_dim()
         self._embedding_ok = None
@@ -558,6 +657,25 @@ class RAGSystem:
             self._bm25_version = -1
         return removed
 
+    def _rebuild_qdrant_objects(self) -> None:
+        """Qdrant collection 被删除后，重建 vector store / index 对象（避免缓存失效）。"""
+        try:
+            from llama_index.core import VectorStoreIndex
+            from llama_index.vector_stores.qdrant import QdrantVectorStore
+
+            store = QdrantVectorStore(
+                client=self._qdrant_client,
+                collection_name=self.config.rag_collection,
+            )
+            self._qdrant_store = store
+            self._qdrant_index = VectorStoreIndex.from_vector_store(
+                store, embed_model=self.embed_model
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("重建 Qdrant 向量存储对象失败：%s", exc)
+            self._qdrant_store = None
+            self._qdrant_index = None
+
     # ------------------------------------------------------------------ 统计
     def stats(self) -> Dict[str, Any]:
         info: Dict[str, Any] = {
@@ -565,6 +683,7 @@ class RAGSystem:
             "engine": "llamaindex",
             "retrieval_mode": self._retrieval_mode,
             "collection": self.config.rag_collection,
+            "vector_store": self.backend,
             "embedding_model": self.config.embedding_model,
             "embedding_base_url": self.embeddings.base_url,
             "embedding_fallback_base_url": getattr(self.embeddings, "fallback_base_url", ""),
@@ -589,6 +708,13 @@ class RAGSystem:
                 "dim": counts["dim"] or info["dim"],
             }
         )
+        if self._qdrant_client is not None:
+            try:
+                info["qdrant_points"] = int(
+                    self._qdrant_client.count(self.config.rag_collection, exact=True).count
+                )
+            except Exception:  # noqa: BLE001 —— collection 尚未创建或 Qdrant 暂时不可用
+                info["qdrant_points"] = 0
         return info
 
     def health(self) -> Dict[str, Any]:
@@ -607,6 +733,8 @@ class RAGSystem:
             "embedding_fallback_base_url": stats.get("embedding_fallback_base_url", ""),
             "embedding_mode": embedding.get("mode", ""),
             "store_embedding_model": stats.get("store_embedding_model", ""),
+            "vector_store": stats["backend"],
+            "qdrant_points": stats.get("qdrant_points", 0),
             "dim": embedding["dim"] or stats["dim"],
             "error": embedding["error"] or stats["last_error"],
         }
