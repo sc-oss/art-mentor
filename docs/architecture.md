@@ -166,12 +166,13 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | [front/src/api/client.ts](../front/src/api/client.ts) | 接口客户端（对话 + 知识库上传/任务/文档）；`streamChat` 手工 SSE 解析 |
 | [front/src/router/index.ts](../front/src/router/index.ts) | 路由分层：`/` 用户端对话、`/admin/knowledge` 管理端知识库 |
 | [front/src/App.vue](../front/src/App.vue) | RouterView 壳（页面切换） |
-| [front/src/views/ChatView.vue](../front/src/views/ChatView.vue) | 用户端对话（原 App.vue 全部逻辑）+ 顶栏「管理端」入口 |
+| [front/src/views/ChatView.vue](../front/src/views/ChatView.vue) | 用户端对话：聊天优先的双端布局（桌面侧栏 / 移动端抽屉），空会话欢迎 + 示例问题 |
 | [front/src/views/KnowledgeView.vue](../front/src/views/KnowledgeView.vue) | 管理端：上传表单、任务轮询、文档列表/删除、检索测试 |
 | [components/PhaseTimeline.vue](../front/src/components/PhaseTimeline.vue) | 8 节点进度条 |
 | [components/RecommendationPanel.vue](../front/src/components/RecommendationPanel.vue) | 冲/稳/保卡片 |
 | [components/SourceList.vue](../front/src/components/SourceList.vue) | 来源列表 + 引用高亮定位 |
-| [components/ChatSidebar.vue](../front/src/components/ChatSidebar.vue) | 画像表单、知识库状态、起手问题 |
+| [components/ChatSidebar.vue](../front/src/components/ChatSidebar.vue) | 侧栏：新对话 + 当前会话；**左下角考生画像入口 + 画像编辑弹窗**（移动端抽屉） |
+| [components/Composer.vue](../front/src/components/Composer.vue) | 聊天输入框：自动增高、圆形发送 / 停止按钮 |
 | [utils/markdown.ts](../front/src/utils/markdown.ts) | 轻量 Markdown→HTML（转义防 XSS）+ 引用上标 |
 
 ---

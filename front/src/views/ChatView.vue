@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 
 import { ApiError, fetchHealth, fetchHistory, fetchOptions, resetThread, streamChat } from '@/api/client'
 import ChatSidebar from '@/components/ChatSidebar.vue'
@@ -72,48 +73,14 @@ const composerRef = ref<InstanceType<typeof Composer> | null>(null)
 /* 计算属性                                                            */
 /* ------------------------------------------------------------------ */
 
-const headerTags = computed(() => [
-  profileDraft.value.province || '未填省份',
-  profileDraft.value.category || '未填科类',
-  profileDraft.value.priority || '默认策略',
-])
-
-const profileSummary = computed(() => {
-  const draft = profileDraft.value
-  return [
-    { label: '省份', value: draft.province || '未填写' },
-    { label: '科类', value: draft.category || '未填写' },
-    { label: '文化分', value: draft.culture_score || '未填写' },
-    { label: '统考分', value: draft.province_score || '未填写' },
-    { label: '全省位次', value: draft.rank || '未填写' },
-    { label: '意向专业', value: draft.preferred_majors || '未填写' },
-    { label: '意向城市', value: draft.preferred_cities || '未填写' },
-    { label: '优先策略', value: draft.priority || '未填写' },
-  ]
-})
-
 const backendOnline = computed(() => health.value?.status === 'ok')
 
-const capabilities = [
-  {
-    title: '考生画像识别',
-    desc: '从自然语言里自动抽取省份、科类、文化分、统考分、位次与意向专业，缺什么会主动追问。',
-  },
-  {
-    title: '双源证据检索',
-    desc: '联网检索最新招生信息 + 本地知识库（综合分折算、位次法等），结论带可点击引用来源。',
-  },
-  {
-    title: '冲稳保梯度建议',
-    desc: '按录取概率划分冲 / 稳 / 保三档，逐条给出参考分数位次、推荐理由与风险提示。',
-  },
-]
-
-const heroMetrics = [
-  { label: '执行链路', value: '画像 → 检索 → 推荐' },
-  { label: '证据来源', value: '联网 + 知识库' },
-  { label: '输出结果', value: '冲稳保三档建议' },
-]
+/** 空会话时的问候语：有画像时带上省份/科类 */
+const welcomeGreeting = computed(() => {
+  const province = profileDraft.value.province
+  const category = profileDraft.value.category
+  return province && category ? `你好，${province}的${category}考生` : '有什么可以帮你的？'
+})
 
 /* ------------------------------------------------------------------ */
 /* 工具函数                                                            */
@@ -286,6 +253,7 @@ function handleNewChat() {
   resetTimeline()
   session.value = { ...session.value, threadId: `t-${Date.now().toString(36)}` }
   persistSession()
+  sidebarOpen.value = false
   void composerRef.value?.focus()
 }
 
@@ -306,6 +274,7 @@ async function handleResetThread() {
   resetTimeline()
   session.value = { ...session.value, threadId: `t-${Date.now().toString(36)}` }
   persistSession()
+  sidebarOpen.value = false
 }
 
 function usePrompt(text: string) {
@@ -510,139 +479,421 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app-shell">
-    <div v-if="sidebarOpen" class="drawer-mask" aria-hidden="true" @click="sidebarOpen = false"></div>
+  <div class="chat-page">
+    <div
+      v-if="sidebarOpen"
+      class="chat-mask"
+      aria-hidden="true"
+      @click="sidebarOpen = false"
+    ></div>
 
     <ChatSidebar
       :draft="profileDraft"
       :session="session"
-      :prompts="starterPrompts"
       :streaming="streaming"
       :open="sidebarOpen"
       @update:draft="updateDraft"
       @save-profile="handleSaveProfile"
       @new-chat="handleNewChat"
       @reset-thread="handleResetThread"
-      @use-prompt="usePrompt"
       @close="sidebarOpen = false"
     />
 
-    <main class="chat-main">
-      <header class="main-header">
-        <div>
-          <h2>艺术生志愿填报助手</h2>
-          <p>说出你的分数、科类与意向，系统自动完成画像识别、双源检索与冲稳保梯度建议。</p>
+    <main class="chat-main-panel">
+      <header class="chat-topbar">
+        <button
+          class="chat-menu-btn"
+          type="button"
+          aria-label="打开侧栏"
+          @click="sidebarOpen = true"
+        >
+          <span></span><span></span><span></span>
+        </button>
+        <div class="chat-topbar-title">
+          <span class="chat-topbar-logo">艺</span>
+          <span>艺术生志愿填报助手</span>
         </div>
-        <div class="header-side">
-          <div class="header-tags">
-            <span>{{ backendOnline ? '后端已连接' : '后端未连接' }}</span>
-            <span v-for="tag in headerTags" :key="tag">{{ tag }}</span>
-          </div>
-          <RouterLink class="ghost-btn" to="/admin/knowledge">管理端</RouterLink>
-          <button
-            class="ghost-btn menu-btn"
-            type="button"
-            aria-label="展开或收起侧栏"
-            @click="sidebarOpen = !sidebarOpen"
-          >
-            侧栏
-          </button>
+        <div class="chat-topbar-right">
+          <span class="chat-status" :class="{ online: backendOnline }">
+            <i></i>{{ backendOnline ? '已连接' : '未连接' }}
+          </span>
+          <RouterLink class="chat-admin-link" to="/admin/knowledge">管理端</RouterLink>
         </div>
       </header>
 
-      <div ref="messageListRef" class="message-list">
-        <!-- 首屏引导面板 -->
-        <section v-if="messages.length === 0" class="onboarding-panel" aria-label="使用引导">
-          <div class="hero-panel">
-            <p class="hero-badge">画像识别 · 双源检索 · 冲稳保</p>
-            <h3>先说分数和意向，剩下的交给艺术生志愿填报助手</h3>
-            <p class="hero-desc">
-              例如：“我是河南美术生，统考235分、文化课480分，想学视觉传达设计，帮我推荐院校”。
-              系统会先确认你的考生画像，再联网与查库取证，最后给出带来源的志愿建议。
+      <div ref="messageListRef" class="chat-scroll">
+        <div class="chat-column">
+          <!-- 空会话欢迎区 -->
+          <section v-if="messages.length === 0" class="chat-welcome" aria-label="开始对话">
+            <div class="chat-welcome-mark" aria-hidden="true">艺</div>
+            <h1>{{ welcomeGreeting }}</h1>
+            <p class="chat-welcome-sub">
+              告诉我你的分数、科类与意向专业，我可以帮你查分数线、算综合分、做冲稳保志愿规划。
             </p>
-            <div class="metric-grid">
-              <article v-for="item in heroMetrics" :key="item.label">
-                <p>{{ item.label }}</p>
-                <strong>{{ item.value }}</strong>
-              </article>
-            </div>
-          </div>
-
-          <div class="capability-grid">
-            <article v-for="item in capabilities" :key="item.title" class="capability-card">
-              <h4>{{ item.title }}</h4>
-              <p>{{ item.desc }}</p>
-            </article>
-          </div>
-
-          <div class="guide-panel">
-            <h4>当前考生画像</h4>
-            <p class="section-sub">画像会随每次提问自动发送给后端，可在左侧修改并保存到本机。</p>
-            <div class="profile-summary">
-              <div v-for="item in profileSummary" :key="item.label" class="profile-summary-item">
-                <span>{{ item.label }}</span>
-                <strong>{{ item.value }}</strong>
-              </div>
-            </div>
-          </div>
-
-          <div class="guide-panel">
-            <h4>示例问题</h4>
-            <div class="prompt-list">
+            <div class="chat-suggestions">
               <button
                 v-for="(prompt, index) in starterPrompts.slice(0, 4)"
                 :key="`seed-${index}`"
-                class="prompt-chip"
+                class="chat-suggestion"
                 type="button"
                 :aria-label="`使用示例问题：${prompt}`"
                 @click="usePrompt(prompt)"
               >
-                {{ prompt }}
+                <span class="chat-suggestion-icon" aria-hidden="true">↗</span>
+                <span>{{ prompt }}</span>
               </button>
             </div>
-          </div>
+            <p v-if="healthError" class="chat-inline-error">
+              后端连接检查失败：{{ healthError }}（请确认后端已启动）
+            </p>
+          </section>
 
-          <p v-if="healthError" class="hint-text">
-            后端连接检查失败：{{ healthError }}（请确认后端已在 127.0.0.1:8000 启动）
-          </p>
-        </section>
+          <template v-else>
+            <MessageBubble
+              v-for="message in messages"
+              :key="message.id"
+              :message="message"
+              :active-cite="activeCite"
+              :bind-source-list="(instance: unknown) => bindSourceList(message.id, instance)"
+              @cite-click="(citeId: string) => handleCiteClick(message.id, citeId)"
+            />
 
-        <MessageBubble
-          v-for="message in messages"
-          :key="message.id"
-          :message="message"
-          :active-cite="activeCite"
-          :bind-source-list="(instance: unknown) => bindSourceList(message.id, instance)"
-          @cite-click="(citeId: string) => handleCiteClick(message.id, citeId)"
-        />
+            <PhaseTimeline
+              v-if="timelineVisible"
+              :visited="visitedPhases"
+              :current="currentPhase"
+              :message="phaseMessage"
+              :finished="!streaming"
+              :index="phaseIndex"
+              :total="phaseTotal"
+            />
 
-        <PhaseTimeline
-          v-if="timelineVisible"
-          :visited="visitedPhases"
-          :current="currentPhase"
-          :message="phaseMessage"
-          :finished="!streaming"
-          :index="phaseIndex"
-          :total="phaseTotal"
-        />
-
-        <FollowUpChips
-          v-if="!streaming && messages.length > 0 && followUps.length > 0"
-          :chips="followUps"
-          @pick="usePrompt"
-        />
+            <FollowUpChips
+              v-if="!streaming && messages.length > 0 && followUps.length > 0"
+              :chips="followUps"
+              @pick="usePrompt"
+            />
+          </template>
+        </div>
       </div>
 
-      <p v-if="errorMessage" class="error-banner" role="alert">{{ errorMessage }}</p>
-
-      <Composer
-        ref="composerRef"
-        v-model="composerText"
-        :streaming="streaming"
-        :can-send="true"
-        @submit="send"
-        @stop="stopGeneration"
-      />
+      <div class="chat-composer-wrap">
+        <div class="chat-column">
+          <p v-if="errorMessage" class="chat-error" role="alert">{{ errorMessage }}</p>
+          <Composer
+            ref="composerRef"
+            v-model="composerText"
+            :streaming="streaming"
+            :can-send="true"
+            @submit="send"
+            @stop="stopGeneration"
+          />
+        </div>
+      </div>
     </main>
   </div>
 </template>
+
+<style scoped>
+/* ------------------------------------------------------------------ */
+/* 用户端：聊天优先布局（桌面 / 移动端双端）                             */
+/* ------------------------------------------------------------------ */
+.chat-page {
+  position: fixed;
+  inset: 0;
+  height: 100dvh;
+  display: flex;
+  overflow: hidden;
+  color: var(--text);
+}
+
+/* 移动端抽屉遮罩（桌面隐藏） */
+.chat-mask {
+  display: none;
+}
+
+.chat-main-panel {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+}
+
+.chat-topbar {
+  flex: 0 0 auto;
+  height: 56px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.chat-menu-btn {
+  display: none;
+  width: 36px;
+  height: 36px;
+  padding: 9px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  cursor: pointer;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.chat-menu-btn span {
+  display: block;
+  height: 1.5px;
+  border-radius: 2px;
+  background: var(--text-soft);
+}
+
+.chat-topbar-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chat-topbar-logo {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: linear-gradient(135deg, var(--indigo-600), #6a4bd0);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.chat-topbar-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+
+.chat-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.chat-status i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tone-danger);
+}
+
+.chat-status.online i {
+  background: var(--tone-bao);
+}
+
+.chat-admin-link {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-soft);
+  text-decoration: none;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  transition: var(--transition);
+  white-space: nowrap;
+}
+
+.chat-admin-link:hover {
+  color: var(--indigo-700);
+  border-color: var(--border-strong);
+}
+
+.chat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 22px 18px 10px;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+}
+
+.chat-column {
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto;
+}
+
+/* 空会话：居中欢迎 + 示例问题 */
+.chat-welcome {
+  min-height: min(62vh, 540px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 24px 0 36px;
+}
+
+.chat-welcome-mark {
+  width: 46px;
+  height: 46px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, var(--indigo-600), #6a4bd0);
+  color: #fff;
+  font-size: 20px;
+  font-weight: 800;
+  box-shadow: var(--shadow-brand);
+}
+
+.chat-welcome h1 {
+  margin: 18px 0 0;
+  font-size: clamp(24px, 3.2vw, 32px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.chat-welcome-sub {
+  margin: 10px 0 0;
+  max-width: 560px;
+  font-size: 14px;
+  line-height: 1.75;
+  color: var(--text-soft);
+}
+
+.chat-suggestions {
+  margin-top: 26px;
+  width: 100%;
+  max-width: 660px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.chat-suggestion {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface-2);
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  text-align: left;
+  cursor: pointer;
+  transition: var(--transition);
+}
+
+.chat-suggestion:hover {
+  border-color: var(--border-strong);
+  background: var(--indigo-100);
+  color: var(--text);
+  transform: translateY(-1px);
+}
+
+.chat-suggestion-icon {
+  flex: 0 0 auto;
+  color: var(--indigo-600);
+  font-weight: 700;
+}
+
+.chat-inline-error {
+  margin: 18px 0 0;
+  font-size: 12px;
+  color: var(--tone-danger);
+}
+
+/* 输入区 */
+.chat-composer-wrap {
+  flex: 0 0 auto;
+  padding: 8px 18px calc(10px + env(safe-area-inset-bottom));
+  background: var(--surface);
+}
+
+.chat-error {
+  margin: 0 0 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--tone-danger);
+  border-radius: 12px;
+  background: rgba(217, 63, 92, 0.08);
+  color: var(--tone-danger);
+  font-size: 12.5px;
+}
+
+@media (max-width: 900px) {
+  .chat-mask {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 35;
+    background: rgba(16, 19, 42, 0.42);
+    backdrop-filter: blur(1px);
+  }
+
+  .chat-menu-btn {
+    display: flex;
+  }
+
+  .chat-topbar {
+    height: auto;
+    min-height: 56px;
+    padding: 0 12px;
+    padding-top: env(safe-area-inset-top);
+  }
+
+  .chat-scroll {
+    padding: 16px 12px 6px;
+  }
+
+  .chat-composer-wrap {
+    padding: 6px 12px calc(8px + env(safe-area-inset-bottom));
+  }
+
+  .chat-welcome {
+    min-height: min(58vh, 460px);
+    padding: 18px 0 26px;
+  }
+
+  .chat-suggestions {
+    margin-top: 20px;
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .chat-topbar-title {
+    font-size: 14px;
+  }
+
+  .chat-status {
+    font-size: 11px;
+  }
+
+  .chat-admin-link {
+    padding: 4px 8px;
+  }
+}
+</style>
