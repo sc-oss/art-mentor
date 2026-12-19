@@ -173,6 +173,8 @@ class AppConfig:
     # --- 联网搜索 ---
     web_search_provider: str = "bocha"  # bocha | offline
     web_search_count: int = 6
+    #: 联网检索限定年份（0 表示不限）；用于博查 freshness 日期范围
+    web_search_year: int = 2026
     bocha_api_key: str = ""
     #: 检索结果进程内缓存 TTL（秒）；<=0 关闭缓存
     search_cache_ttl: int = 1800
@@ -314,6 +316,7 @@ class AppConfig:
                 data, "web_search_provider", "WEB_SEARCH_PROVIDER", "bocha"
             ).lower(),
             web_search_count=_resolve_int(data, "web_search_count", "WEB_SEARCH_COUNT", 6),
+            web_search_year=max(0, _resolve_int(data, "web_search_year", "WEB_SEARCH_YEAR", 2026)),
             search_cache_ttl=_resolve_int(data, "search_cache_ttl", "SEARCH_CACHE_TTL", 1800),
             search_max_workers=max(
                 1, min(_resolve_int(data, "search_max_workers", "SEARCH_MAX_WORKERS", 3), 8)

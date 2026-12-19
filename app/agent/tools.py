@@ -56,7 +56,14 @@ def _domain_of(url: str) -> str:
         return ""
 
 
-def bocha_search(query: str, *, api_key: str, count: int = 6, timeout: float = 30.0) -> List[Dict[str, Any]]:
+def bocha_search(
+    query: str,
+    *,
+    api_key: str,
+    count: int = 6,
+    timeout: float = 30.0,
+    freshness: str = "noLimit",
+) -> List[Dict[str, Any]]:
     """调用博查（Bocha）Web Search API。
 
     返回统一结构：[{title, url, snippet, domain, published_at, provider}]
@@ -72,7 +79,7 @@ def bocha_search(query: str, *, api_key: str, count: int = 6, timeout: float = 3
     payload = {
         "query": query,
         "summary": True,
-        "freshness": "noLimit",
+        "freshness": freshness or "noLimit",
         "count": max(1, min(int(count), 20)),
     }
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -128,8 +135,12 @@ def web_search(
             "error": "已配置为离线模式（WEB_SEARCH_PROVIDER=offline）",
         }
     fetch_count = count or config.web_search_count
+    year = int(getattr(config, "web_search_year", 0) or 0)
+    freshness = f"{year}-01-01..{year}-12-31" if year > 0 else "noLimit"
     cache_ttl = float(getattr(config, "search_cache_ttl", 0) or 0)
-    cache_key = _cache_key("web", query, provider=provider, count=fetch_count)
+    cache_key = _cache_key(
+        "web", query, provider=provider, count=fetch_count, freshness=freshness
+    )
     if cache_ttl > 0:
         cached = _SEARCH_CACHE.get(cache_key)
         if isinstance(cached, dict) and "records" in cached:
@@ -143,6 +154,7 @@ def web_search(
         api_key=config.bocha_api_key,
         count=fetch_count,
         timeout=float(config.llm_timeout),
+        freshness=freshness,
     )
     stats = {
         "provider": provider,
@@ -150,6 +162,7 @@ def web_search(
         "hits": len(records),
         "elapsed_ms": int((datetime.now() - started).total_seconds() * 1000),
         "cache_hit": False,
+        "freshness": freshness,
         "error": "" if records else "未取得结果（额度、网络或关键词问题）",
     }
     # 只缓存有结果的查询：空结果可能是临时网络/额度问题，不应固化

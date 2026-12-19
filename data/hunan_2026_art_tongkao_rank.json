@@ -1,0 +1,441 @@
+{
+  "meta": {
+    "province": "湖南",
+    "year": 2026,
+    "category": "美术与设计类",
+    "exam_type": "province_exam",
+    "title": "湖南省2026年普通高考艺术类专业统考成绩1分段统计表（美术与设计类）",
+    "source_url": "https://www.hneeb.cn/hnxxg/741/742/ys1fd26/E04.htm",
+    "source_page": "http://jyt.hunan.gov.cn/jyt/sjyt/hnsjyksy/web/ksyzkzx/202601/t20260120_33897572.html",
+    "fetched_at": "2026-12-20",
+    "total_candidates": 13496,
+    "note": "官方统考成绩1分段；累计人数含分数高于表中最高分段的考生。"
+  },
+  "rows": [
+    {
+      "score": 270,
+      "count": 8,
+      "cumulative": 33
+    },
+    {
+      "score": 269,
+      "count": 21,
+      "cumulative": 54
+    },
+    {
+      "score": 268,
+      "count": 18,
+      "cumulative": 72
+    },
+    {
+      "score": 267,
+      "count": 24,
+      "cumulative": 96
+    },
+    {
+      "score": 266,
+      "count": 39,
+      "cumulative": 135
+    },
+    {
+      "score": 265,
+      "count": 46,
+      "cumulative": 181
+    },
+    {
+      "score": 264,
+      "count": 50,
+      "cumulative": 231
+    },
+    {
+      "score": 263,
+      "count": 35,
+      "cumulative": 266
+    },
+    {
+      "score": 262,
+      "count": 59,
+      "cumulative": 325
+    },
+    {
+      "score": 261,
+      "count": 90,
+      "cumulative": 415
+    },
+    {
+      "score": 260,
+      "count": 91,
+      "cumulative": 506
+    },
+    {
+      "score": 259,
+      "count": 82,
+      "cumulative": 588
+    },
+    {
+      "score": 258,
+      "count": 87,
+      "cumulative": 675
+    },
+    {
+      "score": 257,
+      "count": 121,
+      "cumulative": 796
+    },
+    {
+      "score": 256,
+      "count": 198,
+      "cumulative": 994
+    },
+    {
+      "score": 255,
+      "count": 201,
+      "cumulative": 1195
+    },
+    {
+      "score": 254,
+      "count": 132,
+      "cumulative": 1327
+    },
+    {
+      "score": 253,
+      "count": 141,
+      "cumulative": 1468
+    },
+    {
+      "score": 252,
+      "count": 235,
+      "cumulative": 1703
+    },
+    {
+      "score": 251,
+      "count": 318,
+      "cumulative": 2021
+    },
+    {
+      "score": 250,
+      "count": 338,
+      "cumulative": 2359
+    },
+    {
+      "score": 249,
+      "count": 242,
+      "cumulative": 2601
+    },
+    {
+      "score": 248,
+      "count": 224,
+      "cumulative": 2825
+    },
+    {
+      "score": 247,
+      "count": 311,
+      "cumulative": 3136
+    },
+    {
+      "score": 246,
+      "count": 470,
+      "cumulative": 3606
+    },
+    {
+      "score": 245,
+      "count": 434,
+      "cumulative": 4040
+    },
+    {
+      "score": 244,
+      "count": 285,
+      "cumulative": 4325
+    },
+    {
+      "score": 243,
+      "count": 304,
+      "cumulative": 4629
+    },
+    {
+      "score": 242,
+      "count": 431,
+      "cumulative": 5060
+    },
+    {
+      "score": 241,
+      "count": 592,
+      "cumulative": 5652
+    },
+    {
+      "score": 240,
+      "count": 568,
+      "cumulative": 6220
+    },
+    {
+      "score": 239,
+      "count": 368,
+      "cumulative": 6588
+    },
+    {
+      "score": 238,
+      "count": 368,
+      "cumulative": 6956
+    },
+    {
+      "score": 237,
+      "count": 565,
+      "cumulative": 7521
+    },
+    {
+      "score": 236,
+      "count": 646,
+      "cumulative": 8167
+    },
+    {
+      "score": 235,
+      "count": 551,
+      "cumulative": 8718
+    },
+    {
+      "score": 234,
+      "count": 407,
+      "cumulative": 9125
+    },
+    {
+      "score": 233,
+      "count": 417,
+      "cumulative": 9542
+    },
+    {
+      "score": 232,
+      "count": 509,
+      "cumulative": 10051
+    },
+    {
+      "score": 231,
+      "count": 510,
+      "cumulative": 10561
+    },
+    {
+      "score": 230,
+      "count": 293,
+      "cumulative": 10854
+    },
+    {
+      "score": 229,
+      "count": 220,
+      "cumulative": 11074
+    },
+    {
+      "score": 228,
+      "count": 365,
+      "cumulative": 11439
+    },
+    {
+      "score": 227,
+      "count": 419,
+      "cumulative": 11858
+    },
+    {
+      "score": 226,
+      "count": 217,
+      "cumulative": 12075
+    },
+    {
+      "score": 225,
+      "count": 116,
+      "cumulative": 12191
+    },
+    {
+      "score": 224,
+      "count": 204,
+      "cumulative": 12395
+    },
+    {
+      "score": 223,
+      "count": 235,
+      "cumulative": 12630
+    },
+    {
+      "score": 222,
+      "count": 169,
+      "cumulative": 12799
+    },
+    {
+      "score": 221,
+      "count": 50,
+      "cumulative": 12849
+    },
+    {
+      "score": 220,
+      "count": 33,
+      "cumulative": 12882
+    },
+    {
+      "score": 219,
+      "count": 112,
+      "cumulative": 12994
+    },
+    {
+      "score": 218,
+      "count": 113,
+      "cumulative": 13107
+    },
+    {
+      "score": 217,
+      "count": 64,
+      "cumulative": 13171
+    },
+    {
+      "score": 216,
+      "count": 13,
+      "cumulative": 13184
+    },
+    {
+      "score": 215,
+      "count": 14,
+      "cumulative": 13198
+    },
+    {
+      "score": 214,
+      "count": 53,
+      "cumulative": 13251
+    },
+    {
+      "score": 213,
+      "count": 64,
+      "cumulative": 13315
+    },
+    {
+      "score": 212,
+      "count": 29,
+      "cumulative": 13344
+    },
+    {
+      "score": 211,
+      "count": 8,
+      "cumulative": 13352
+    },
+    {
+      "score": 210,
+      "count": 5,
+      "cumulative": 13357
+    },
+    {
+      "score": 209,
+      "count": 17,
+      "cumulative": 13374
+    },
+    {
+      "score": 208,
+      "count": 26,
+      "cumulative": 13400
+    },
+    {
+      "score": 207,
+      "count": 21,
+      "cumulative": 13421
+    },
+    {
+      "score": 206,
+      "count": 4,
+      "cumulative": 13425
+    },
+    {
+      "score": 205,
+      "count": 1,
+      "cumulative": 13426
+    },
+    {
+      "score": 204,
+      "count": 9,
+      "cumulative": 13435
+    },
+    {
+      "score": 203,
+      "count": 7,
+      "cumulative": 13442
+    },
+    {
+      "score": 202,
+      "count": 8,
+      "cumulative": 13450
+    },
+    {
+      "score": 201,
+      "count": 3,
+      "cumulative": 13453
+    },
+    {
+      "score": 200,
+      "count": 6,
+      "cumulative": 13459
+    },
+    {
+      "score": 199,
+      "count": 5,
+      "cumulative": 13464
+    },
+    {
+      "score": 198,
+      "count": 4,
+      "cumulative": 13468
+    },
+    {
+      "score": 197,
+      "count": 4,
+      "cumulative": 13472
+    },
+    {
+      "score": 196,
+      "count": 4,
+      "cumulative": 13476
+    },
+    {
+      "score": 195,
+      "count": 5,
+      "cumulative": 13481
+    },
+    {
+      "score": 194,
+      "count": 2,
+      "cumulative": 13483
+    },
+    {
+      "score": 192,
+      "count": 2,
+      "cumulative": 13485
+    },
+    {
+      "score": 191,
+      "count": 1,
+      "cumulative": 13486
+    },
+    {
+      "score": 190,
+      "count": 1,
+      "cumulative": 13487
+    },
+    {
+      "score": 189,
+      "count": 2,
+      "cumulative": 13489
+    },
+    {
+      "score": 188,
+      "count": 3,
+      "cumulative": 13492
+    },
+    {
+      "score": 187,
+      "count": 2,
+      "cumulative": 13494
+    },
+    {
+      "score": 175,
+      "count": 1,
+      "cumulative": 13495
+    },
+    {
+      "score": 166,
+      "count": 1,
+      "cumulative": 13496
+    }
+  ]
+}

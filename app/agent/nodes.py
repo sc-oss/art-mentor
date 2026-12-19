@@ -26,7 +26,14 @@ from langchain_core.runnables import RunnableConfig
 from .config import AppConfig
 from .llm import LLMError, build_chat_model, invoke_text, task_prompt
 from .rag import RAGSystem
-from .scores import CATEGORY_MAJORS, get_primary_year, query_admission_scores
+from .scores import (
+    CATEGORY_MAJORS,
+    get_primary_year,
+    lookup_score_rank,
+    major_display_for_category,
+    majors_matching_category,
+    query_admission_scores,
+)
 from .state import VolunteerState, merge_unique
 from .tools import (
     default_search_plan,
@@ -198,6 +205,49 @@ def _reliability_of(domain: str, source_type: str) -> str:
     if any(key in domain for key in ("gaokao", "eol.cn", "people.com.cn", "xinhuanet", "chinanews")):
         return "中"
     return "低"
+
+
+_EVIDENCE_NEGATIVE_KEYWORDS = (
+    "停招", "停止招生", "不再招生", "取消招生", "撤销", "未招生",
+    "无招生计划", "不招生", "退出招生", "停办",
+)
+_EVIDENCE_CONFLICT_KEYWORDS = ("不一致", "冲突", "存疑", "待核实", "有误", "错误", "矛盾")
+
+
+def _evidence_hits_for_school(
+    school: str, evidence_pool: Sequence[Dict[str, Any]]
+) -> tuple[str, str]:
+    """在整合证据里查找与某院校相关的风险/存疑提示。
+
+    返回 (negative_note, conflict_note)。低可靠性来源的负面信息只作为存疑提示，
+    不直接移除院校卡片。
+    """
+    school = str(school or "").strip()
+    if len(school) < 3 or not evidence_pool:
+        return "", ""
+    negative = ""
+    conflict = ""
+    for evidence in evidence_pool:
+        if not isinstance(evidence, dict):
+            continue
+        haystack = " ".join(
+            str(evidence.get(key) or "")
+            for key in ("title", "claim", "note", "summary", "snippet")
+        )
+        if school not in haystack:
+            continue
+        claim = str(
+            evidence.get("claim") or evidence.get("title") or evidence.get("snippet") or ""
+        )[:160]
+        reliability = str(evidence.get("reliability") or "未知")
+        if any(keyword in haystack for keyword in _EVIDENCE_NEGATIVE_KEYWORDS):
+            if reliability == "低":
+                conflict = conflict or claim
+            else:
+                negative = negative or claim
+        elif any(keyword in haystack for keyword in _EVIDENCE_CONFLICT_KEYWORDS):
+            conflict = conflict or claim
+    return negative, conflict
 
 
 def _format_records_for_prompt(records: Sequence[Dict[str, Any]]) -> str:
@@ -500,6 +550,53 @@ class VolunteerNodes:
                 )
         except (TypeError, ValueError):
             pass
+
+        # 4.5) 位次补全：统考位次用官方一分段；综合分位次用（当前为模拟的）一分段，明确标注
+        try:
+            db = self.config.resolve_path(self.config.scores_db_path)
+            p_province = str(merged.get("province") or "").strip() or None
+            p_category = str(merged.get("category") or "").strip() or None
+            if p_province and p_category:
+                if (
+                    merged.get("province_rank") in (None, "", 0)
+                    and merged.get("province_score") not in (None, "")
+                ):
+                    official = lookup_score_rank(
+                        float(merged.get("province_score") or 0),
+                        exam_type="province_exam",
+                        province=p_province,
+                        category=p_category,
+                        db_path=db,
+                    )
+                    if official and not official.get("is_simulated"):
+                        merged["province_rank"] = official["rank"]
+                        merged["province_rank_source"] = "2026 湖南美术与设计类统考一分段（官方）"
+                        merged["province_rank_is_simulated"] = False
+                comp_value = merged.get("comprehensive_score")
+                if comp_value in (None, ""):
+                    est2 = merged.get("comprehensive_estimate") or {}
+                    if est2 and not est2.get("deprecated"):
+                        comp_value = est2.get("comprehensive_score")
+                if comp_value not in (None, ""):
+                    comp_rank = lookup_score_rank(
+                        float(comp_value),
+                        exam_type="comprehensive",
+                        province=p_province,
+                        category=p_category,
+                        db_path=db,
+                    )
+                    if comp_rank:
+                        merged["comprehensive_rank"] = comp_rank["rank"]
+                        merged["comprehensive_rank_is_simulated"] = bool(
+                            comp_rank.get("is_simulated")
+                        )
+                        merged["comprehensive_rank_source"] = (
+                            "2026 综合分一分段（模拟参考）"
+                            if comp_rank.get("is_simulated")
+                            else "2026 综合分一分段（官方）"
+                        )
+        except (TypeError, ValueError) as exc:
+            logger.debug("位次补全失败：%s", exc)
 
         missing = _clean_str_list(payload.get("missing"), 5)
         if not missing:
@@ -809,7 +906,9 @@ class VolunteerNodes:
         follow_ups: List[str] = []
 
         # --- 先用结构化数据分档（最可靠）---
-        structured = self._structured_recommend(profile)
+        structured = self._structured_recommend(
+            profile, evidence_pool=list(state.get("evidence_pool") or [])
+        )
         if structured is not None:
             recommendations = structured["recommendations"]
             summary = structured["summary"]
@@ -913,12 +1012,20 @@ class VolunteerNodes:
             "phase": "recommend_done",
         }
 
-    def _structured_recommend(self, profile: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def _structured_recommend(
+        self,
+        profile: Dict[str, Any],
+        *,
+        evidence_pool: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Optional[Dict[str, Any]]:
         """基于结构化投档线数据给出冲稳保三档；没有可用分数时返回 None。
 
-        只使用主年（`is_primary=1`，由数据决定、不写死年份）的数据，
-        绝不把参考年（2024/2025）混入分差计算。
-        省份取自画像；库里没有该省数据时返回 None，回落到模型链路。
+        在 SQL 分档基础上增加：
+          * 意向专业优先/过滤：专业组名称直接命中优先；同科类作为兜底，
+            卡片专业文案优先展示匹配到的意向专业；
+          * 证据参与卡片：负面证据可移除卡片（每档至少保留 3 张），存疑证据只做标注；
+          * 综合分位次（当前为模拟一分段）写入摘要与推荐理由；统考位次由 profile 携带。
+        只使用主年（`is_primary=1`），绝不把参考年混入分差计算。
         """
         combined = profile.get("comprehensive_score")
         if not combined:
@@ -948,7 +1055,7 @@ class VolunteerNodes:
                 "source": "structured",
             }
 
-        db = self.config.scores_db_file if hasattr(self.config, "scores_db_file") else None
+        db = self.config.resolve_path(self.config.scores_db_path)
 
         # ★ 先做资格判断：文化/专业两条控制线都过才有资格填报本科提前批平行组
         culture_score = profile.get("culture_score")
@@ -975,6 +1082,7 @@ class VolunteerNodes:
                 "eligibility": eligibility,
             }
 
+        # 拉宽候选池，便于意向专业/证据过滤后仍能保证每档至少 3 条
         result = query_admission_scores(
             my_score,
             category=category,
@@ -982,49 +1090,187 @@ class VolunteerNodes:
             batch="本科提前批",      # ★ 锁定批次：否则本科提前批与高职专科批的投档线会混在一起分档
             tolerance=40.0,
             include_reference=False,  # ★ 主年 only（来自数据标记，不写死年份）
-            chong_limit=5, wen_limit=10, bao_limit=5,  # ★ 冲5/稳10/保5，避免几十条堆砌
+            chong_limit=20, wen_limit=40, bao_limit=20,
             db_path=db,
         )
         if not result.get("ok"):
             return None
-
         primary_year = result.get("primary_year")
-        recs: Dict[str, List[Dict[str, Any]]] = {"chong": [], "wen": [], "bao": []}
+
+        preferred_raw = [str(m).strip() for m in (profile.get("preferred_majors") or []) if str(m).strip()]
+        matched_preferred = majors_matching_category(preferred_raw, category)
+        evidence_pool = list(evidence_pool or [])
+
+        # 综合分位次（当前为模拟一分段；表缺失时为 None）
+        my_rank: Optional[int] = None
+        my_rank_simulated = False
+        try:
+            profile_rank = profile.get("comprehensive_rank")
+            if profile_rank not in (None, "", 0):
+                my_rank = int(profile_rank)
+                my_rank_simulated = bool(profile.get("comprehensive_rank_is_simulated"))
+            else:
+                rank_info = lookup_score_rank(
+                    my_score,
+                    exam_type="comprehensive",
+                    year=primary_year,
+                    province=province,
+                    category=category,
+                    db_path=db,
+                )
+                if rank_info:
+                    my_rank = int(rank_info["rank"])
+                    my_rank_simulated = bool(rank_info.get("is_simulated"))
+        except (TypeError, ValueError):
+            my_rank = None
+
+        rank_cache: Dict[float, Optional[Dict[str, Any]]] = {}
+
+        def school_rank(score_value: Any) -> Optional[Dict[str, Any]]:
+            try:
+                key = float(score_value)
+            except (TypeError, ValueError):
+                return None
+            if key not in rank_cache:
+                rank_cache[key] = lookup_score_rank(
+                    key,
+                    exam_type="comprehensive",
+                    year=primary_year,
+                    province=province,
+                    category=category,
+                    db_path=db,
+                )
+            return rank_cache[key]
+
+        candidates: Dict[str, List[Dict[str, Any]]] = {"chong": [], "wen": [], "bao": []}
+        evidence_annotated = 0
         for key in ("chong", "wen", "bao"):
             for item in result["buckets"].get(key) or []:
                 year = item.get("year", primary_year)
-                diff = float(item.get("score", 0)) - my_score
+                try:
+                    score_value = float(item.get("score", 0))
+                except (TypeError, ValueError):
+                    score_value = 0.0
+                diff = score_value - my_score
                 if abs(diff) < 1.0:
                     diff_text = "与你分数基本持平"
                 else:
                     diff_text = f"与你相差 {diff:+.1f} 分"
-                recs[key].append(
+
+                item_category = str(item.get("category") or category or "")
+                group_text = " ".join(
+                    str(item.get(k) or "")
+                    for k in ("group_name", "category_full", "category")
+                )
+                direct_match = any(
+                    pm in group_text or (pm.split("（")[0].split("(")[0].strip() in group_text)
+                    for pm in preferred_raw
+                )
+                priority = 0 if direct_match else (1 if item_category == category else 2)
+
+                major_text = major_display_for_category(preferred_raw, item_category)
+                risk = "投档线为投档最低分，非录取最低分；所列专业为意向/类别举例，具体专业以该专业组招生计划为准"
+                negative, conflict = _evidence_hits_for_school(
+                    str(item.get("school") or ""), evidence_pool
+                )
+                drop = False
+                if negative:
+                    risk += f"；证据提示：{negative[:100]}"
+                    drop = True
+                    evidence_annotated += 1
+                elif conflict:
+                    risk += f"；证据提示（存疑）：{conflict[:100]}"
+                    evidence_annotated += 1
+
+                reason = f"{year} 年 {item_category} 投档线 {item.get('score')}，{diff_text}"
+                rank_info = school_rank(score_value)
+                if rank_info:
+                    simulated = bool(rank_info.get("is_simulated")) or my_rank_simulated
+                    tag = "（模拟）" if simulated else ""
+                    if my_rank:
+                        reason += f"；综合分位次约 {rank_info['rank']}，你约 {my_rank}{tag}"
+                    else:
+                        reason += f"；综合分位次约 {rank_info['rank']}{tag}"
+
+                candidates[key].append(
                     {
-                        "college": item.get("school", ""),
-                        "major": CATEGORY_MAJORS.get(item.get("category", ""), "（见专业组）"),
-                        "stage": item.get("batch", "本科提前批"),
-                        "refer_score": f"{item.get('score')}（{year} 投档线，专业组 {item.get('group_no')}）",
-                        "probability": "",
-                        "reason": f"{year} 年 {item.get('category')} 投档线 {item.get('score')}，{diff_text}",
-                        "risk": "投档线为投档最低分，非录取最低分；所列专业为类别典型举例，具体专业以招生计划为准",
+                        "priority": priority,
+                        "drop": drop,
+                        "item": {
+                            "college": item.get("school", ""),
+                            "major": major_text,
+                            "stage": item.get("batch", "本科提前批"),
+                            "refer_score": f"{item.get('score')}（{year} 投档线，专业组 {item.get('group_no')}）",
+                            "probability": "",
+                            "reason": reason,
+                            "risk": risk,
+                        },
                     }
                 )
+
+        target_limits = {"chong": 5, "wen": 10, "bao": 5}
+        recs: Dict[str, List[Dict[str, Any]]] = {"chong": [], "wen": [], "bao": []}
+        shortages: List[str] = []
+        dropped_count = 0
+        for key in ("chong", "wen", "bao"):
+            rows = sorted(candidates[key], key=lambda candidate: candidate["priority"])
+            clean = [candidate for candidate in rows if not candidate["drop"]]
+            chosen = clean[: target_limits[key]]
+            # 证据过滤后不足 3 条 → 把带风险提示的卡片补回来，保证每档至少 3 条
+            if len(chosen) < 3:
+                for candidate in rows:
+                    if not candidate["drop"] or candidate in chosen:
+                        continue
+                    chosen.append(candidate)
+                    if len(chosen) >= 3:
+                        break
+            if len(chosen) < 3:
+                shortages.append(key)
+            recs[key] = [candidate["item"] for candidate in chosen]
+            dropped_count += sum(
+                1 for candidate in rows if candidate["drop"] and candidate not in chosen
+            )
+
         if not any(recs.values()):
             return None
+        counts = {key: len(recs[key]) for key in ("chong", "wen", "bao")}
+        total = sum(counts.values())
         scope = f"{province}{category}" if province else f"（全国）{category}"
         eligibility_note = ""
         if eligibility and eligibility.get("ok"):
             eligibility_note = (
                 f"（控制线：文化 {eligibility['culture_line']} / 专业 {eligibility['major_line']}，已过线）"
             )
+        rank_note = ""
+        if my_rank:
+            rank_note = f"；综合分位次约 {my_rank}（{'模拟参考' if my_rank_simulated else '官方'}）"
+        evidence_note = ""
+        if evidence_pool:
+            evidence_note = f"已结合 {len(evidence_pool)} 条证据校验"
+            if dropped_count:
+                evidence_note += f"，移除/替换风险项 {dropped_count} 条"
+            if evidence_annotated:
+                evidence_note += f"，标注 {evidence_annotated} 条"
+        preference_note = ""
+        if preferred_raw and not matched_preferred:
+            preference_note = (
+                f"；意向专业 {'、'.join(preferred_raw[:3])} 与当前科类不匹配，按科类展示"
+            )
+        shortage_labels = {"chong": "冲", "wen": "稳", "bao": "保"}
+        shortage_note = ""
+        gaps: List[str] = []
+        if shortages:
+            shortage_note = "；" + "、".join(shortage_labels[k] for k in shortages) + "档可用院校不足 3 条"
+            gaps = [f"{shortage_labels[k]}档可用院校不足 3 条" for k in shortages]
+
         return {
             "recommendations": recs,
             "summary": (
-                f"基于 {primary_year} 年投档线（仅主年，参考年未混入）按综合分 {my_score:.1f} 分分档；"
-                f"{scope} 给出 冲{len(recs['chong'])}/稳{len(recs['wen'])}/保{len(recs['bao'])} "
-                f"共 {result['total']} 个院校专业组。{eligibility_note}"
+                f"基于 {primary_year} 年投档线（仅主年，参考年未混入）按综合分 {my_score:.1f} 分分档{rank_note}；"
+                f"{scope} 给出 冲{counts['chong']}/稳{counts['wen']}/保{counts['bao']} 共 {total} 个院校专业组。"
+                f"{eligibility_note}{evidence_note}{preference_note}{shortage_note}"
             ),
-            "gaps": [],
+            "gaps": gaps,
             "source": "structured",
             "eligibility": eligibility or {},
         }
@@ -1110,10 +1356,19 @@ class VolunteerNodes:
         audit_flags = state.get("audit_flags") or []
         fusion = str(state.get("fusion") or "")
         gaps = state.get("gaps") or []
+        rank_info = {
+            "province_rank": profile.get("province_rank"),
+            "province_rank_source": profile.get("province_rank_source", ""),
+            "province_rank_is_simulated": profile.get("province_rank_is_simulated"),
+            "comprehensive_rank": profile.get("comprehensive_rank"),
+            "comprehensive_rank_source": profile.get("comprehensive_rank_source", ""),
+            "comprehensive_rank_is_simulated": profile.get("comprehensive_rank_is_simulated"),
+        }
         return (
             f"考生问题：{state.get('query', '')}\n"
             f"考生画像：{json.dumps(profile, ensure_ascii=False)}\n"
-            f"资格/控制线：{json.dumps(eligibility, ensure_ascii=False)}\n\n"
+            f"资格/控制线：{json.dumps(eligibility, ensure_ascii=False)}\n"
+            f"位次信息：{json.dumps(rank_info, ensure_ascii=False)}\n\n"
             f"【结构化推荐（SQL 投档线）】\n{self._format_recommendations_for_prompt(recommendations) or '（无）'}\n"
             f"推荐摘要：{summary or '（无）'}\n\n"
             f"【RAG+Web 整合证据】\n{self._format_evidence_pool_for_prompt(evidence_pool) or '（无）'}\n"
@@ -1301,7 +1556,17 @@ class VolunteerNodes:
             )
         rank = profile.get("province_rank")
         if rank not in (None, "", 0):
-            lines.append(f"- 全省位次：{rank}")
+            sim_tag = "（模拟）" if profile.get("province_rank_is_simulated") else ""
+            source_tag = (
+                "（2026 统考一分段）"
+                if not sim_tag and profile.get("province_rank_source")
+                else ""
+            )
+            lines.append(f"- 统考位次：约 {rank} 名{sim_tag}{source_tag}")
+        comp_rank = profile.get("comprehensive_rank")
+        if comp_rank not in (None, "", 0):
+            sim_tag = "（模拟参考）" if profile.get("comprehensive_rank_is_simulated") else ""
+            lines.append(f"- 综合分位次：约 {comp_rank} 名{sim_tag}")
 
         if eligibility.get("ok"):
             status = "已过线" if eligibility.get("eligible") else "未过线"

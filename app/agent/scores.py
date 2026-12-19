@@ -23,9 +23,10 @@
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 logger = logging.getLogger("art_mentor.scores")
 
@@ -60,6 +61,37 @@ CATEGORY_MAJORS: Dict[str, str] = {
     "音乐类（方向未细分）": "音乐学（师范）、音乐教育",
     "戏曲类": "表演（戏曲表演）、音乐表演（戏曲音乐）、作曲（戏曲作曲）等（走省际联考，不进平行组）",
 }
+
+
+def _major_base_name(major: str) -> str:
+    return re.split(r"[（(]", str(major or "").strip())[0].strip()
+
+
+def majors_matching_category(
+    preferred_majors: Optional[Sequence[Any]], category: Optional[str]
+) -> List[str]:
+    """返回与给定科类匹配的意向专业（按名称包含关系匹配）。"""
+    text = CATEGORY_MAJORS.get(str(category or ""), "")
+    matched: List[str] = []
+    for raw in preferred_majors or []:
+        major = str(raw or "").strip()
+        if not major:
+            continue
+        base = _major_base_name(major)
+        if major in text or (base and base in text):
+            if major not in matched:
+                matched.append(major)
+    return matched
+
+
+def major_display_for_category(
+    preferred_majors: Optional[Sequence[Any]], category: Optional[str], *, max_items: int = 3
+) -> str:
+    """卡片上的专业文案：优先展示意向专业，否则回退到类别典型专业。"""
+    matched = majors_matching_category(preferred_majors, category)
+    if matched:
+        return "、".join(matched[:max_items]) + "（意向）"
+    return CATEGORY_MAJORS.get(str(category or ""), "（见专业组）")
 
 
 def _connect(db_path: Path) -> Optional[sqlite3.Connection]:
@@ -270,6 +302,79 @@ def query_admission_scores(
         conn.close()
 
 
+def lookup_score_rank(
+    score: float,
+    *,
+    exam_type: str = "comprehensive",
+    year: Optional[int] = None,
+    province: Optional[str] = None,
+    category: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """按分数查累计位次（score_rank 表）。
+
+    `exam_type`：
+      * `province_exam`：省级统考成绩一分段（官方）；
+      * `comprehensive`：综合分一分段（当前为模拟，is_simulated=1）。
+
+    返回 `{rank, score, ..., is_simulated}`；表不存在或无匹配返回 None。
+    """
+    try:
+        target = float(score)
+    except (TypeError, ValueError):
+        return None
+    path = db_path or _default_db_path()
+    conn = _connect(path)
+    if conn is None:
+        return None
+    try:
+        if year is None:
+            year = _query_primary_year(conn)
+        if year is None:
+            return None
+        where = ["year = ?", "exam_type = ?", "score IS NOT NULL"]
+        params: List[Any] = [int(year), str(exam_type)]
+        if province:
+            where.append("province = ?")
+            params.append(str(province))
+        if category:
+            where.append("category = ?")
+            params.append(str(category))
+        clause = " AND ".join(where)
+        select = (
+            "SELECT year, province, category, exam_type, score, cumulative, is_simulated, source "
+            "FROM score_rank WHERE "
+        )
+        row = conn.execute(
+            f"{select}{clause} AND score <= ? ORDER BY score DESC LIMIT 1",
+            [*params, target],
+        ).fetchone()
+        if row is None:
+            # 低于表内最低分：取最低分对应的累计人数（总人数）
+            row = conn.execute(
+                f"{select}{clause} ORDER BY score ASC LIMIT 1",
+                params,
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "ok": True,
+            "rank": int(row["cumulative"]),
+            "score": float(row["score"]),
+            "year": int(row["year"]),
+            "province": row["province"],
+            "category": row["category"],
+            "exam_type": row["exam_type"],
+            "is_simulated": bool(row["is_simulated"]),
+            "source": row["source"],
+        }
+    except sqlite3.Error as exc:
+        logger.debug("读取位次表失败（可能尚未灌入位次数据）：%s", exc)
+        return None
+    finally:
+        conn.close()
+
+
 def get_score_stats(
     *, category: Optional[str] = None, batch: Optional[str] = None,
     year: Optional[int] = None, province: Optional[str] = None,
@@ -439,6 +544,9 @@ def _default_db_path() -> Path:
 
 __all__ = [
     "query_admission_scores",
+    "lookup_score_rank",
+    "majors_matching_category",
+    "major_display_for_category",
     "get_score_stats",
     "get_control_lines",
     "check_eligibility",

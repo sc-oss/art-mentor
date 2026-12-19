@@ -82,12 +82,12 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | --- | --- | --- | --- | --- |
 | `intent` | query | 判断是否与志愿填报相关 | `route` `intent_category` `intent_reason` | 正则关键词 `rule_intent()` |
 | `chitchat` | query | 普通对话（不相关分支） | `answer` | 固定兜底话术 |
-| `profile` | query+记忆 | 抽取/合并考生画像，补综合分估算 | `profile` `profile_missing` `follow_up_questions` | 保留已有画像，missing 用固定字段表 |
+| `profile` | query+记忆 | 抽取/合并考生画像，补综合分估算；补全统考位次（官方）与综合分位次（模拟） | `profile` `profile_missing` `follow_up_questions` | 保留已有画像，missing 用固定字段表 |
 | `plan` | profile | 生成 web/local 两路检索词 | `plan` `search_plan` | `default_search_plan()` 规则生成 |
-| `web_search` | search_plan | 博查检索 → 结构化证据（可信度分级） | `web_evidence` `retrieval_stats` `web_search_trace` | 空结果继续跑 |
+| `web_search` | search_plan | 博查检索（默认限定 2026 日期范围）→ 结构化证据（可信度分级） | `web_evidence` `retrieval_stats` `web_search_trace` | 空结果继续跑 |
 | `local_rag` | search_plan | 本地知识库检索 → 结构化证据 | `local_evidence` `retrieval_stats` `local_rag_trace` | 向量不可用退关键词检索 |
 | `fuse` | 两路证据 | 去重、按可靠性/相关度排序、规则审计、建 source_index（确定性，不调 LLM） | `evidence_pool` `source_index` `audit_flags` `gaps` | 无证据时返回固定缺口提示 |
-| `recommend` | 画像（+证据） | 产出冲/稳/保三档结构化建议；结构化成功时直接返回，否则回落到模型 | `recommendations` `recommendation_summary` `recommendation_source` `eligibility` `needs_more` | 无证据→给"需补充信息"文案 |
+| `recommend` | 画像（+证据） | 产出冲/稳/保三档结构化建议；意图专业优先/过滤、证据校验（每档至少 3 条）；结构化成功时直接返回，否则回落到模型 | `recommendations` `recommendation_summary` `recommendation_source` `eligibility` `needs_more` | 无证据→给"需补充信息"文案 |
 | `reflect` | gaps | 针对缺口生成补充检索计划 | `supplementary_queries` `iteration+1` | 用规则计划补位 |
 | `finalize` | 画像 + SQL 推荐 + 证据池 | 把 SQL 结构化推荐与 RAG+Web 整合证据一起交给 LLM，生成成绩分析 + 志愿建议概览 | `answer` | 模型不可用回退 `_compose_answer`；证据为空也照常作答 |
 
@@ -100,6 +100,8 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 助手消息的推荐卡片通过 `message_artifacts` 表（按回答内容哈希关联）持久化，`runtime.history()` 回放时挂回 `recommendations` 字段，刷新页面仍能显示冲/稳/保卡片。
 `splitDisclaimer()` 会把回答末尾的「数据与合规提示」拆出，渲染在推荐卡片最下方；推荐面板按档分行（冲 → 稳 → 保），每档内卡片横向铺开并自动换行（桌面约 5 张/行，窄屏自动减列）。
 回答最下方再追加「扩展提问」建议（由最后一条带推荐卡片的回答生成，历史会话同样显示，点击填入输入框）。
+
+**位次与意向专业（2026-12 调整）**：`score_rank` 表保存湖南 2026 美术与设计类位次；官方统考一分段来自湖南省教育考试院，综合分一分段未公布，当前为模拟分布（`is_simulated=1`），回答与卡片会标注「模拟」。`_structured_recommend()` 优先按意向专业匹配专业组名称/科类，并在卡片上展示意向专业；由于投档线库只有专业组级别、没有组内专业名单，无法保证某专业组一定开设该意向专业。证据池中的停招/冲突信息会移除或标注卡片，但每档至少保留 3 条。联网检索默认限定 2026 年（`WEB_SEARCH_YEAR`），重排保持关闭。
 
 **速度优化（2026-12 调整）**：`intent` 高置信时直接用规则结果、`profile` 核心字段齐全且输入无分数/位次冲突时跳过抽取、`plan` 用 `default_search_plan()` 规则生成；未命中规则的辅助任务走 `fast_model`（默认 `qwen-flash`，本机 `qwen-turbo` 未开通）；web/local 单通道内多检索词并发执行（`search_max_workers`，默认 3）；检索结果进程内缓存（`search_cache_ttl`，默认 1800s，知识库增删后自动清空）。
 
@@ -167,6 +169,12 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | [memory/base.py](../app/agent/memory/base.py) | `MemoryType` / `MemoryEntry` / `BaseMemory` 抽象 |
 | [memory/sqlite_store.py](../app/agent/memory/sqlite_store.py) | 本地兜底存储（short_term_messages / short_term_summaries / memory_entries / user_profiles / message_artifacts） |
 | [memory/backends.py](../app/agent/memory/backends.py) | Redis 短期 / Postgres 长期（连不上就降级） |
+
+### 数据与脚本
+| 文件 | 职责 |
+| --- | --- |
+| [scripts/seed_rank_data.py](../scripts/seed_rank_data.py) | 灌入湖南 2026 美术与设计类位次数据（官方统考一分段 + 模拟综合分分段） |
+| [data/hunan_2026_art_tongkao_rank.json](../data/hunan_2026_art_tongkao_rank.json) | 官方统考一分段快照（湖南省教育考试院） |
 
 ### 前端
 | 文件 | 职责 |
