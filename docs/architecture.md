@@ -86,15 +86,16 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | `plan` | profile | 生成 web/local 两路检索词 | `plan` `search_plan` | `default_search_plan()` 规则生成 |
 | `web_search` | search_plan | 博查检索 → 结构化证据（可信度分级） | `web_evidence` `retrieval_stats` `web_search_trace` | 空结果继续跑 |
 | `local_rag` | search_plan | 本地知识库检索 → 结构化证据 | `local_evidence` `retrieval_stats` `local_rag_trace` | 向量不可用退关键词检索 |
-| `fuse` | 两路证据 | 去重、交叉验证、冲突审计、建 source_index | `evidence_pool` `source_index` `audit_flags` `gaps` | 无证据时返回固定缺口提示 |
-| `recommend` | 证据池+画像 | 产出冲/稳/保三档结构化建议 | `recommendations` `recommendation_summary` `recommendation_source` `eligibility` `needs_more` | 无证据→给"需补充信息"文案 |
+| `fuse` | 两路证据 | 去重、按可靠性/相关度排序、规则审计、建 source_index（确定性，不调 LLM） | `evidence_pool` `source_index` `audit_flags` `gaps` | 无证据时返回固定缺口提示 |
+| `recommend` | 画像（+证据） | 产出冲/稳/保三档结构化建议；结构化成功时直接返回，否则回落到模型 | `recommendations` `recommendation_summary` `recommendation_source` `eligibility` `needs_more` | 无证据→给"需补充信息"文案 |
 | `reflect` | gaps | 针对缺口生成补充检索计划 | `supplementary_queries` `iteration+1` | 用规则计划补位 |
-| `finalize` | 画像+推荐 | 拼精简答复：成绩分析 + 志愿建议概览（不再调用 LLM 复述证据） | `answer` | 结构化数据兜底，始终可用 |
+| `finalize` | 画像 + SQL 推荐 + 证据池 | 把 SQL 结构化推荐与 RAG+Web 整合证据一起交给 LLM，生成成绩分析 + 志愿建议概览 | `answer` | 模型不可用回退 `_compose_answer`；证据为空也照常作答 |
 
 **最终答复口径**（2026-12 调整）：回答只保留「成绩分析」（综合分/折算口径、文化/统考、资格线）与
 「志愿建议」概览（冲/稳/保数量与参考投档线区间），**不包含本地知识库内容，不带 `[WEB]/[LOC]` 引用，
 不生成「参考资料」，也不展示「链路 / 命中数」**；详细院校在下方「志愿建议 · 共 N 条」的冲/稳/保三档中展示。
 `source_index` 与 `sources` 仍保留在后端状态/接口中，便于调试，但前端消息气泡不再展示。
+`finalize` 会把「SQL 结构化推荐」与「RAG+Web 整合后的证据池」一起交给模型生成答复；即便两路检索都没有证据，仍基于 SQL 与画像作答；证据只用于修正事实与风险判断，不产生引用标记。
 历史会话中的旧版长回答在展示时会由 `front/src/utils/legacy.ts` 自动清理：去掉「参考资料」、「下一步要补充的信息」、审计提示与「暂不推荐」等旧段落，推荐卡片仍保留。
 助手消息的推荐卡片通过 `message_artifacts` 表（按回答内容哈希关联）持久化，`runtime.history()` 回放时挂回 `recommendations` 字段，刷新页面仍能显示冲/稳/保卡片。
 `splitDisclaimer()` 会把回答末尾的「数据与合规提示」拆出，渲染在推荐卡片最下方；推荐面板按档分行（冲 → 稳 → 保），每档内卡片横向铺开并自动换行（桌面约 5 张/行，窄屏自动减列）。

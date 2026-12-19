@@ -651,7 +651,11 @@ class VolunteerNodes:
 
     # ================================================================== 7. 证据融合
     def fuse(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
-        """融合两路证据、做冲突审计、建立来源索引。"""
+        """确定性融合两路证据：去重、排序、建立证据池与审计标记。
+
+        不再调用 LLM；证据的「理解与交叉验证」下沉到 finalize，由模型结合 SQL
+        结构化推荐统一完成，从而避免重复支付两次模型往返。
+        """
         self._phase(config, "fuse", "正在融合证据…")
         web_evidence = list(state.get("web_evidence") or [])
         local_evidence = list(state.get("local_evidence") or [])
@@ -664,70 +668,59 @@ class VolunteerNodes:
                 "evidence_pool": [],
                 "source_index": [],
                 "audit_flags": [{"type": "信息缺口", "detail": "联网与本地知识库均未命中，建议先灌入语料或使用更具体的关键词。"}],
-                "gaps": ["缺少可支撑建议的院校与分数证据"],
+                "gaps": [],
                 "phase": "fuse_done",
             }
 
-        payload, _raw = self._call(
-            "fuse",
-            f"考生问题：{state.get('query', '')}\n"
-            f"考生画像：{json.dumps(state.get('profile') or {}, ensure_ascii=False)}\n\n"
-            f"【web 证据】\n{_format_evidence_for_prompt(web_evidence) or '（无）'}\n\n"
-            f"【local 证据】\n{_format_evidence_for_prompt(local_evidence) or '（无）'}\n\n"
-            "请输出融合与审计 JSON。",
-            temperature=0.2,
+        # 可靠性优先、相关度其次，只保留 top 证据，控制 finalize 的输入规模
+        reliability_rank = {"高": 0, "中": 1, "低": 2}
+        ranked = sorted(
+            all_evidence,
+            key=lambda item: (
+                reliability_rank.get(str(item.get("reliability")), 2),
+                -float(item.get("relevance") or 0.0),
+            ),
         )
-        payload = payload or {}
-        valid_ids = {str(item["source_id"]) for item in all_evidence}
+        top = ranked[:12]
+
         pool: List[Dict[str, Any]] = []
-        for item in _as_list(payload.get("evidence_pool")):
-            if not isinstance(item, dict):
-                continue
-            source_id = str(item.get("source_id") or "")
-            if source_id not in valid_ids:
-                continue
+        for item in top:
+            points = list(item.get("key_points") or [])
+            claim = str(item.get("summary") or (points[0] if points else ""))[:300]
+            support_level = "强" if item.get("reliability") == "高" else ("中" if item.get("reliability") == "中" else "弱")
             pool.append(
                 {
-                    "source_id": source_id,
-                    "claim": str(item.get("claim") or "")[:300],
-                    "support_level": str(item.get("support_level") or "中"),
-                    "note": str(item.get("note") or "")[:200],
+                    "source_id": item.get("source_id", ""),
+                    "source_type": item.get("source_type", ""),
+                    "title": item.get("title", ""),
+                    "domain": item.get("domain", "") or item.get("doc_id", ""),
+                    "claim": claim,
+                    "support_level": support_level,
+                    "reliability": item.get("reliability", "未知"),
+                    "note": f"{item.get('source_type', '')}｜可靠性 {item.get('reliability', '未知')}",
                 }
             )
-        if not pool:
-            pool = [
-                {
-                    "source_id": item["source_id"],
-                    "claim": str(item.get("summary") or (item.get("key_points") or [""])[0])[:300],
-                    "support_level": "强" if item.get("reliability") == "高" else "中",
-                    "note": f"可靠性：{item.get('reliability', '未知')}",
-                }
-                for item in all_evidence
-            ]
 
         audit_flags: List[Dict[str, Any]] = []
-        for item in _as_list(payload.get("audit_flags")):
-            if isinstance(item, dict):
-                audit_flags.append(
-                    {"type": str(item.get("type") or "风险"), "detail": str(item.get("detail") or "")[:200]}
-                )
-        if not audit_flags:
-            low = [item["source_id"] for item in all_evidence if item.get("reliability") == "低"]
-            if low:
-                audit_flags.append(
-                    {"type": "来源可靠性", "detail": f"以下来源可靠性较低，结论需交叉验证：{'、'.join(low[:5])}"}
-                )
+        low = [item["source_id"] for item in all_evidence if item.get("reliability") == "低"]
+        if low:
             audit_flags.append(
-                {"type": "时效风险", "detail": "分数与招生计划逐年变化，请以当年官方公布为准。"}
+                {"type": "来源可靠性", "detail": f"以下来源可靠性较低，结论需交叉验证：{'、'.join(low[:5])}"}
             )
+        audit_flags.append(
+            {"type": "时效风险", "detail": "分数与招生计划逐年变化，请以当年官方公布为准。"}
+        )
 
-        gaps = _clean_str_list(payload.get("gaps"), 5)
+        fusion = (
+            f"本地知识库 {len(local_evidence)} 条、联网 {len(web_evidence)} 条，"
+            f"合并去重后 {len(all_evidence)} 条证据，取前 {len(top)} 条参与回答。"
+        )
         return {
-            "fusion": str(payload.get("fusion") or "证据已融合。"),
-            "evidence_pool": merge_unique(pool),
+            "fusion": fusion,
+            "evidence_pool": pool,
             "source_index": source_index,
             "audit_flags": audit_flags,
-            "gaps": gaps,
+            "gaps": [],  # 不在此制造信息缺口，避免触发无意义的补搜
             "phase": "fuse_done",
         }
 
@@ -1014,15 +1007,26 @@ class VolunteerNodes:
 
     # ================================================================== 10. 撰写
     def finalize(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
-        """输出精简版最终答复：成绩分析 + 志愿建议概览。
+        """最终答复：把 SQL 结构化推荐与 RAG+Web 整合证据一起交给模型生成。
 
-        设计：
-          * 不再把证据池交给模型逐条复述（此前的长文与下方「志愿建议 · 共 20 条」重复）；
-          * 不包含本地知识库内容、不带 [LOC]/[WEB] 引用、不生成「参考资料」；
-          * 详细院校见前端「志愿建议」的冲 / 稳 / 保三档结构。
+        即使两路检索都没命中证据，也仍会基于 SQL 推荐与画像作答（证据为空只是少了外部
+        佐证）；模型不可用时回退到确定性的 `_compose_answer`。
         """
-        self._phase(config, "finalize", "正在整理成绩分析与志愿建议…")
-        answer = self._compose_answer(state)
+        self._phase(config, "finalize", "正在综合成绩与证据，生成建议…")
+        answer = ""
+        try:
+            model = self._llm("finalize", 0.2)
+            answer = invoke_text(
+                model,
+                task_prompt("finalize"),
+                self._finalize_user_prompt(state),
+                retries=self.config.llm_max_retries,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("finalize 模型调用失败，回退到模板：%s", exc)
+        answer = (answer or "").strip()
+        if not answer:
+            answer = self._compose_answer(state)
         return {
             "answer": answer,
             "answer_markdown": answer,
@@ -1030,6 +1034,57 @@ class VolunteerNodes:
             "messages": [AIMessage(content=answer)],
             "phase": "finalize_done",
         }
+
+    def _finalize_user_prompt(self, state: VolunteerState) -> str:
+        """拼给 finalize 模型的上下文：画像 + 资格 + SQL 推荐 + 整合证据。"""
+        profile = state.get("profile") or {}
+        eligibility = state.get("eligibility") or {}
+        recommendations = state.get("recommendations") or {}
+        summary = str(state.get("recommendation_summary") or "")
+        evidence_pool = state.get("evidence_pool") or []
+        audit_flags = state.get("audit_flags") or []
+        fusion = str(state.get("fusion") or "")
+        gaps = state.get("gaps") or []
+        return (
+            f"考生问题：{state.get('query', '')}\n"
+            f"考生画像：{json.dumps(profile, ensure_ascii=False)}\n"
+            f"资格/控制线：{json.dumps(eligibility, ensure_ascii=False)}\n\n"
+            f"【结构化推荐（SQL 投档线）】\n{self._format_recommendations_for_prompt(recommendations) or '（无）'}\n"
+            f"推荐摘要：{summary or '（无）'}\n\n"
+            f"【RAG+Web 整合证据】\n{self._format_evidence_pool_for_prompt(evidence_pool) or '（无）'}\n"
+            f"证据概览：{fusion or '（无）'}\n"
+            f"审计提示：{json.dumps(audit_flags, ensure_ascii=False)}\n"
+            f"信息缺口：{json.dumps(gaps, ensure_ascii=False)}\n\n"
+            "请输出最终答复（Markdown）。"
+        )
+
+    @staticmethod
+    def _format_recommendations_for_prompt(recommendations: Dict[str, Any]) -> str:
+        labels = {"chong": "冲", "wen": "稳", "bao": "保"}
+        lines: List[str] = []
+        for key in ("chong", "wen", "bao"):
+            items = recommendations.get(key) or []
+            if not items:
+                lines.append(f"- {labels[key]}：无")
+                continue
+            for item in items:
+                reason = f"｜理由：{item.get('reason')}" if item.get("reason") else ""
+                risk = f"｜风险：{item.get('risk')}" if item.get("risk") else ""
+                lines.append(
+                    f"- {labels[key]}｜{item.get('college', '')}｜{item.get('major', '')}"
+                    f"｜{item.get('refer_score', '')}{reason}{risk}"
+                )
+        return "\n".join(lines) if lines else "（无）"
+
+    @staticmethod
+    def _format_evidence_pool_for_prompt(evidence_pool: Sequence[Dict[str, Any]]) -> str:
+        lines: List[str] = []
+        for item in evidence_pool:
+            lines.append(
+                f"- [{item.get('source_id', '')}]（{item.get('support_level', '中')}/"
+                f"{item.get('reliability', '未知')}）{item.get('claim', '')}"
+            )
+        return "\n".join(lines) if lines else "（无）"
 
     # ------------------------------------------------------------------ 内部实现
     def _queries_for(self, state: VolunteerState, channel: str, iteration: int) -> List[Dict[str, Any]]:
@@ -1057,50 +1112,53 @@ class VolunteerNodes:
         config: Optional[RunnableConfig],
         query: str = "",
     ) -> List[Dict[str, Any]]:
-        """把原始检索结果交给模型整成结构化证据；模型不可用时直接由原始结果构造。"""
+        """把原始检索结果规则化成结构化证据（不再逐条调用 LLM）。
+
+        设计变化：最终答复由 finalize 阶段统一交给模型，结合 SQL 推荐与这里的证据
+        一起生成，因此这里只做轻量整理即可，避免 web/local 分支产生大量 LLM 往返。
+        """
         if not raw_records:
             return []
-        payload, _raw = self._call(
-            task,
-            f"原始检索结果：\n{_format_records_for_prompt(raw_records)}\n\n"
-            f"考生问题：{query}\n\n"
-            "请输出结构化证据 JSON。",
-            temperature=0.2,
-        )
-        by_id = {str(record["source_id"]): record for record in raw_records}
         evidence: List[Dict[str, Any]] = []
-        for item in _as_list((payload or {}).get("evidence")):
-            if not isinstance(item, dict):
-                continue
-            source_id = str(item.get("source_id") or "")
-            record = by_id.get(source_id)
-            if record is None:
-                continue
+        for record in raw_records:
+            snippet = str(record.get("snippet") or "").strip()
+            title = str(record.get("title") or "").strip()
+            source_type = str(record.get("source_type") or "web")
+            domain = str(record.get("domain") or record.get("doc_id") or "")
             try:
-                relevance = float(item.get("relevance", 0.6))
+                relevance = float(record.get("score") or record.get("relevance") or 0.6)
             except (TypeError, ValueError):
                 relevance = 0.6
             evidence.append(
                 {
                     **record,
-                    "key_points": _clean_str_list(item.get("key_points"), 4),
-                    "reliability": str(item.get("reliability") or _reliability_of(record.get("domain", ""), record["source_type"])),
+                    "key_points": self._key_points_from_snippet(snippet, title),
+                    "reliability": _reliability_of(domain, source_type),
                     "relevance": max(0.0, min(1.0, relevance)),
-                    "summary": str(item.get("summary") or "")[:300],
+                    "summary": (snippet or title)[:300],
                 }
             )
-        if not evidence:
-            evidence = [
-                {
-                    **record,
-                    "key_points": [str(record.get("snippet") or "")[:80]] if record.get("snippet") else [],
-                    "reliability": _reliability_of(record.get("domain", ""), record["source_type"]),
-                    "relevance": 0.6,
-                    "summary": str(record.get("title") or "")[:120],
-                }
-                for record in raw_records
-            ]
         return evidence
+
+    @staticmethod
+    def _key_points_from_snippet(snippet: str, title: str) -> List[str]:
+        """把摘要/标题按标点切成最多 3 条短要点（规则版，不依赖模型）。"""
+        text = re.sub(r"\s+", " ", (snippet or title or "").strip())
+        if not text:
+            return []
+        parts = [p.strip() for p in re.split(r"[。；;！？!?]", text) if p.strip()]
+        if not parts:
+            parts = [text]
+        points: List[str] = []
+        for part in parts:
+            part = re.sub(r"\s+", " ", part)
+            if len(part) > 60:
+                part = part[:60] + "…"
+            if part and part not in points:
+                points.append(part)
+            if len(points) >= 3:
+                break
+        return points
 
     @staticmethod
     def _public_source(item: Dict[str, Any]) -> Dict[str, Any]:
