@@ -101,6 +101,8 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 `splitDisclaimer()` 会把回答末尾的「数据与合规提示」拆出，渲染在推荐卡片最下方；推荐面板按档分行（冲 → 稳 → 保），每档内卡片横向铺开并自动换行（桌面约 5 张/行，窄屏自动减列）。
 回答最下方再追加「扩展提问」建议（由最后一条带推荐卡片的回答生成，历史会话同样显示，点击填入输入框）。
 
+**速度优化（2026-12 调整）**：`intent` 高置信时直接用规则结果、`profile` 核心字段齐全且输入无分数/位次冲突时跳过抽取、`plan` 用 `default_search_plan()` 规则生成；未命中规则的辅助任务走 `fast_model`（默认 `qwen-flash`，本机 `qwen-turbo` 未开通）；web/local 单通道内多检索词并发执行（`search_max_workers`，默认 3）；检索结果进程内缓存（`search_cache_ttl`，默认 1800s，知识库增删后自动清空）。
+
 ---
 
 ## 4. 文件职责速查
@@ -124,11 +126,12 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | [config.py](../app/agent/config.py) | `AppConfig`（frozen dataclass）与加载顺序：**env > config.json > 默认** |
 | [state.py](../app/agent/state.py) | `VolunteerState` 定义、`create_initial_state`、reducer |
 | [prompts.py](../app/agent/prompts.py) | 9 个 system prompt，首行 `【任务:xxx】` 标签 |
-| [llm.py](../app/agent/llm.py) | 模型工厂（tongyi/openai/mock）、`invoke_text`、JSON 兜底、离线 Mock |
-| [nodes.py](../app/agent/nodes.py) | 10 个节点实现 + 规则意图 + JSON 解析 + 精简成绩分析 |
+| [llm.py](../app/agent/llm.py) | 模型工厂（tongyi/openai/mock）、`invoke_text`、JSON 兜底、离线 Mock；辅助任务按 `fast_model` 选小模型 |
+| [nodes.py](../app/agent/nodes.py) | 10 个节点实现 + 规则意图/画像/检索计划 + JSON 解析 + 并行检索 |
 | [graph.py](../app/agent/graph.py) | 节点注册、条件边、并行扇出/汇聚、编译 |
 | [runtime.py](../app/agent/runtime.py) | 运行时装配：记忆/rag/checkpointer/图，对外提供 stream/run/history |
-| [tools.py](../app/agent/tools.py) | 博查搜索、知识库检索、综合分折算、检索计划兜底 |
+| [tools.py](../app/agent/tools.py) | 博查搜索、知识库检索（带进程内缓存）、综合分折算、检索计划兜底 |
+| [query_cache.py](../app/agent/query_cache.py) | 线程安全 TTL 查询缓存（web/local 检索结果复用） |
 | [checkpointer.py](../app/agent/checkpointer.py) | postgres → redis → memory 降级；连接生命周期 |
 
 ### RAG（LlamaIndex 检索引擎）
@@ -213,7 +216,7 @@ Agent 层的 `config.py` **在模块导入时就 load_dotenv**，所以 CLI、�
 | 向量化 | 主 bge-m3（本地 Ollama） | 备 DashScope v3（1024）→ 关键词检索 | 主服务超时/不可达 → 备用；主备均失败或维度不一致 → 关键词 |
 | 联网搜索 | 博查 | 空结果 + 审计提示 | 无 Key / 额度用尽 / 网络失败 |
 | 模型 | ChatTongyi | Mock（离线样例） | `LLM_PROVIDER=mock`；真实调用失败时节点走规则兜底 |
-| 最终答复 | 模型生成 | `_fallback_answer()` 结构化拼接 | 模型调用失败 |
+| 最终答复 | 模型生成 | `_compose_answer()` 确定性拼接 | 模型调用失败 |
 
 **设计意图**：任何单点故障都不该让整条链路 500。你可以在 `/health/deep` 里看到**实际生效**的后端。
 

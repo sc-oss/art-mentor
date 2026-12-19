@@ -397,7 +397,14 @@ class AgentRuntime:
         if self.rag is None:
             return {"error": "RAG 未初始化"}
         targets = paths or [str(self.config.corpus_dir)]
-        return self.rag.ingest_paths(targets, rebuild=rebuild)
+        result = self.rag.ingest_paths(targets, rebuild=rebuild)
+        try:
+            from .tools import clear_search_cache
+
+            clear_search_cache()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("清理检索缓存失败：%s", exc)
+        return result
 
     # ------------------------------------------------------------------ 健康
     def health(self) -> Dict[str, Any]:

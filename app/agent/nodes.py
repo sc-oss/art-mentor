@@ -16,6 +16,7 @@ import json
 import logging
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -89,6 +90,51 @@ def rule_intent(query: str) -> tuple[bool, str, float]:
         return False, "属于问候或闲聊", 0.8
     # 与艺考无关的短句（如「今天心情不好」）交给模型判断，规则给弱相关
     return False, "未命中志愿填报关键词", 0.5
+
+
+def _profile_core_complete(profile: Dict[str, Any]) -> bool:
+    """画像是否已具备「省份 + 科类 + 可计算综合分」的核心字段。"""
+    province = str(profile.get("province") or "").strip()
+    category = str(profile.get("category") or "").strip()
+    if not province or not category:
+        return False
+    if profile.get("comprehensive_score") not in (None, ""):
+        return True
+    return (
+        profile.get("culture_score") not in (None, "", 0)
+        and profile.get("province_score") not in (None, "", 0)
+    )
+
+
+def _profile_needs_llm(profile: Dict[str, Any], query: str) -> bool:
+    """规则优先：核心画像已齐、且本次输入没有明显分数/位次冲突时不再调模型。"""
+    if not _profile_core_complete(profile):
+        return True
+    text = query or ""
+    score_hints = re.findall(
+        r"(?:文化课?|统考|联考|专业|综合(?:成绩|分)?)\s*(?:成绩|分)?\s*[是为：:=]?\s*(\d{2,3}(?:\.\d+)?)",
+        text,
+    )
+    if score_hints:
+        known: set[float] = set()
+        for key in ("culture_score", "province_score", "comprehensive_score"):
+            try:
+                value = profile.get(key)
+                if value not in (None, ""):
+                    known.add(round(float(value), 1))
+            except (TypeError, ValueError):
+                continue
+        if any(round(float(value), 1) not in known for value in score_hints):
+            return True
+    rank_match = re.search(r"(?:位次|排名)[^\d]{0,6}(\d{1,6})", text)
+    if rank_match:
+        try:
+            current_rank = int(profile.get("province_rank"))
+        except (TypeError, ValueError):
+            current_rank = None
+        if current_rank != int(rank_match.group(1)):
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------- #
@@ -308,13 +354,17 @@ class VolunteerNodes:
         self._phase(config, "intent", "正在判断问题类型…")
         rule_related, rule_reason, rule_confidence = rule_intent(query)
 
-        payload, _raw = self._call(
-            "intent",
-            f"用户输入：{query}\n规则引擎初判：{'相关' if rule_related else '不相关'}（{rule_reason}）\n"
-            f"请按要求输出 JSON。",
-            temperature=0.0,
-        )
-        payload = payload or {}
+        # 规则高置信时直接采用规则结果，避免意图判断这一层再等一次模型往返
+        if rule_confidence >= 0.8:
+            payload: Dict[str, Any] = {}
+        else:
+            payload, _raw = self._call(
+                "intent",
+                f"用户输入：{query}\n规则引擎初判：{'相关' if rule_related else '不相关'}（{rule_reason}）\n"
+                f"请按要求输出 JSON。",
+                temperature=0.0,
+            )
+            payload = payload or {}
         related = payload.get("related")
         related = rule_related if related is None else bool(related)
         reason = str(payload.get("reason") or rule_reason)
@@ -407,25 +457,27 @@ class VolunteerNodes:
         if isinstance(request_profile, dict):
             merged.update({key: value for key, value in request_profile.items() if value not in (None, "")})
 
-        # 3) 交给模型从对话里再抽取一次
-        payload, _raw = self._call(
-            "profile",
-            "已有画像（JSON）：\n"
-            f"{json.dumps(merged, ensure_ascii=False)}\n\n"
-            f"用户本次输入：{query}\n\n"
-            f"对话与记忆摘要：\n{self._memory_context(state) or '（无）'}\n\n"
-            "请输出合并后的画像 JSON。",
-            temperature=0.1,
-        )
-        payload = payload or {}
-        extracted = payload.get("profile") if isinstance(payload.get("profile"), dict) else {}
-        for key, value in extracted.items():
-            if value in (None, "", [], {}):
-                continue
-            if isinstance(value, list) and isinstance(merged.get(key), list):
-                merged[key] = list(dict.fromkeys([*merged[key], *[str(v) for v in value]]))
-            else:
-                merged[key] = value
+        # 3) 规则优先：核心字段已齐且输入无冲突时，直接使用合并后的画像，不调用模型
+        payload: Dict[str, Any] = {}
+        if _profile_needs_llm(merged, query):
+            payload, _raw = self._call(
+                "profile",
+                "已有画像（JSON）：\n"
+                f"{json.dumps(merged, ensure_ascii=False)}\n\n"
+                f"用户本次输入：{query}\n\n"
+                f"对话与记忆摘要：\n{self._memory_context(state) or '（无）'}\n\n"
+                "请输出合并后的画像 JSON。",
+                temperature=0.1,
+            )
+            payload = payload or {}
+            extracted = payload.get("profile") if isinstance(payload.get("profile"), dict) else {}
+            for key, value in extracted.items():
+                if value in (None, "", [], {}):
+                    continue
+                if isinstance(value, list) and isinstance(merged.get(key), list):
+                    merged[key] = list(dict.fromkeys([*merged[key], *[str(v) for v in value]]))
+                else:
+                    merged[key] = value
 
         # 3.5) 本次请求**显式传入**的字段优先级最高：
         #      模型抽取（尤其离线 Mock）可能覆盖掉用户明确给出的值（如省份），必须再盖回来
@@ -483,44 +535,34 @@ class VolunteerNodes:
 
     # ================================================================== 4. 规划
     def plan(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
-        """生成 web / local 两路检索计划。"""
+        """生成 web / local 两路检索计划（规则版，不调用 LLM）。"""
         self._phase(config, "plan", "正在制定检索计划…")
         query = str(state.get("query") or "")
         profile = state.get("profile") or {}
-        payload, _raw = self._call(
-            "plan",
-            f"考生问题：{query}\n\n"
-            f"考生画像：{json.dumps(profile, ensure_ascii=False)}\n\n"
-            f"记忆摘要：\n{self._memory_context(state) or '（无）'}\n\n"
-            "请输出检索计划 JSON。",
-            temperature=0.2,
-        )
-        payload = payload or {}
-        queries: List[Dict[str, Any]] = []
-        for item in _as_list(payload.get("queries")):
+        queries = default_search_plan(profile, query)
+
+        # 每路最多 3 条，总体最多 5 条
+        limited: List[Dict[str, Any]] = []
+        counters = {"web": 0, "local": 0}
+        for item in queries:
             if not isinstance(item, dict):
                 continue
             channel = str(item.get("channel") or "").strip().lower()
             text = str(item.get("query") or "").strip()
             if channel not in {"web", "local"} or not text:
                 continue
-            queries.append(
-                {"channel": channel, "query": text, "reason": str(item.get("reason") or "")[:80]}
-            )
-        if not queries:
-            queries = default_search_plan(profile, query)
-        # 每路最多 3 条，总体最多 5 条
-        limited: List[Dict[str, Any]] = []
-        counters = {"web": 0, "local": 0}
-        for item in queries:
-            if len(limited) >= 5:
-                break
-            if counters[item["channel"]] >= 3:
+            if len(limited) >= 5 or counters[channel] >= 3:
                 continue
-            counters[item["channel"]] += 1
-            limited.append(item)
+            counters[channel] += 1
+            limited.append(
+                {
+                    "channel": channel,
+                    "query": text,
+                    "reason": str(item.get("reason") or "")[:80],
+                }
+            )
 
-        analysis = str(payload.get("analysis") or "").strip() or "按「先规则、后分数」的顺序检索。"
+        analysis = "按「先规则、后分数」的顺序检索。"
         return {
             "plan": analysis,
             "analysis": analysis,
@@ -540,9 +582,19 @@ class VolunteerNodes:
         new_evidence: List[Dict[str, Any]] = []
         total_hits = 0
 
-        for q_index, item in enumerate(queries, start=1):
+        def _fetch_web(item: Dict[str, Any]) -> tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
             text = str(item.get("query") or "")
-            records, search_stats = web_search(text, self.config)
+            try:
+                records, search_stats = web_search(text, self.config)
+                return text, records or [], search_stats or {}
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("联网检索异常 query=%s：%s", text, exc)
+                return text, [], {"ok": False, "hits": 0, "error": str(exc)}
+
+        results = self._run_parallel(queries, _fetch_web)
+        for q_index, (item, (text, records, search_stats)) in enumerate(
+            zip(queries, results), start=1
+        ):
             total_hits += int(search_stats.get("hits") or 0)
             trace.append({"query": text, "reason": item.get("reason", ""), **search_stats})
             if not records:
@@ -599,10 +651,23 @@ class VolunteerNodes:
         new_evidence: List[Dict[str, Any]] = []
         total_hits = 0
 
-        for q_index, item in enumerate(queries, start=1):
+        filters = self._rag_filter_kwargs(state)
+
+        def _fetch_local(item: Dict[str, Any]) -> tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
             text = str(item.get("query") or "")
-            filters = self._rag_filter_kwargs(state)
-            records, search_stats = knowledge_base_search(text, self.config, rag=self.rag, **filters)
+            try:
+                records, search_stats = knowledge_base_search(
+                    text, self.config, rag=self.rag, **filters
+                )
+                return text, records or [], search_stats or {}
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("本地检索异常 query=%s：%s", text, exc)
+                return text, [], {"ok": False, "hits": 0, "error": str(exc)}
+
+        results = self._run_parallel(queries, _fetch_local)
+        for q_index, (item, (text, records, search_stats)) in enumerate(
+            zip(queries, results), start=1
+        ):
             total_hits += int(search_stats.get("hits") or 0)
             trace.append({"query": text, "reason": item.get("reason", ""), **search_stats})
             if not records:
@@ -1087,6 +1152,16 @@ class VolunteerNodes:
         return "\n".join(lines) if lines else "（无）"
 
     # ------------------------------------------------------------------ 内部实现
+    def _run_parallel(self, items: Sequence[Any], worker: Callable[[Any], Any]) -> List[Any]:
+        """按配置并发执行同一通道内的多个检索词；单条/串行配置时退化为顺序执行。"""
+        if not items:
+            return []
+        workers = max(1, int(getattr(self.config, "search_max_workers", 3) or 3))
+        if workers <= 1 or len(items) <= 1:
+            return [worker(item) for item in items]
+        with ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
+            return list(pool.map(worker, items))
+
     def _queries_for(self, state: VolunteerState, channel: str, iteration: int) -> List[Dict[str, Any]]:
         """取该通道要执行的检索词：迭代时用补充计划，首轮用主计划。"""
         if iteration > 0:

@@ -91,6 +91,9 @@ class AppConfig:
     llm_provider: str = "tongyi"  # tongyi | openai | mock
     api_key: str = ""
     model: str = "qwen-plus"
+    #: 辅助任务（intent / profile / plan / evidence / reflect）使用的小模型；留空则复用 model
+    #: 本机实测 qwen-turbo 未开通，qwen-flash 可用且更快
+    fast_model: str = "qwen-flash"
     embedding_model: str = "text-embedding-v1"
     #: 自定义 embedding 服务基址（OpenAI 兼容 /v1/embeddings），如内网私服
     #: http://192.168.1.10:11434/v1；留空则使用 DashScope 官方地址
@@ -171,6 +174,10 @@ class AppConfig:
     web_search_provider: str = "bocha"  # bocha | offline
     web_search_count: int = 6
     bocha_api_key: str = ""
+    #: 检索结果进程内缓存 TTL（秒）；<=0 关闭缓存
+    search_cache_ttl: int = 1800
+    #: 单通道内多个检索词并发执行的最大线程数（1 表示串行）
+    search_max_workers: int = 3
 
     # --- 本地降级存储 ---
     sqlite_path: str = "data/art_mentor.db"
@@ -198,6 +205,7 @@ class AppConfig:
             llm_provider=_resolve_str(data, "llm_provider", "LLM_PROVIDER", "tongyi").lower(),
             api_key=_resolve_str(data, "api_key", "DASHSCOPE_API_KEY", ""),
             model=_resolve_str(data, "model", "MODEL", "qwen-plus"),
+            fast_model=_resolve_str(data, "fast_model", "FAST_MODEL", "qwen-flash"),
             embedding_model=_resolve_str(
                 data, "embedding_model", "EMBEDDING_MODEL", "text-embedding-v1"
             ),
@@ -306,6 +314,10 @@ class AppConfig:
                 data, "web_search_provider", "WEB_SEARCH_PROVIDER", "bocha"
             ).lower(),
             web_search_count=_resolve_int(data, "web_search_count", "WEB_SEARCH_COUNT", 6),
+            search_cache_ttl=_resolve_int(data, "search_cache_ttl", "SEARCH_CACHE_TTL", 1800),
+            search_max_workers=max(
+                1, min(_resolve_int(data, "search_max_workers", "SEARCH_MAX_WORKERS", 3), 8)
+            ),
             bocha_api_key=_resolve_str(data, "bocha_api_key", "BOCHA_API_KEY", ""),
             sqlite_path=_resolve_str(data, "sqlite_path", "SQLITE_PATH", "data/art_mentor.db"),
             local_vector_dir=_resolve_str(

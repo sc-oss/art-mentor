@@ -349,6 +349,12 @@ class KnowledgeService:
         if not result.get("found") or result.get("error"):
             return result
         result["files_deleted"] = self._remove_upload_files(doc_id)
+        try:
+            from ...agent.tools import clear_search_cache
+
+            clear_search_cache()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("清理检索缓存失败：%s", exc)
         return result
 
     # ------------------------------------------------------------------ 内部

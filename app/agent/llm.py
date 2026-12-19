@@ -212,7 +212,19 @@ class MockChatModel:
 # --------------------------------------------------------------------------- #
 # 真实模型
 # --------------------------------------------------------------------------- #
-def _build_tongyi(config: AppConfig, temperature: float) -> Any:
+#: 辅助任务 → 默认走 fast_model（qwen-flash 等小模型）；质量敏感任务仍用主模型
+FAST_TASKS = frozenset({"intent", "profile", "plan", "evidence", "reflect"})
+
+
+def model_for_task(config: AppConfig, task: str) -> str:
+    """按任务选择模型：辅助任务优先 fast_model，未配置则回退 model。"""
+    fast = str(getattr(config, "fast_model", "") or "").strip()
+    if fast and task in FAST_TASKS:
+        return fast
+    return str(config.model or "")
+
+
+def _build_tongyi(config: AppConfig, temperature: float, *, model_name: Optional[str] = None) -> Any:
     """构造 ChatTongyi。
 
     注意（踩过的坑）：langchain-community 0.4.x 的 ChatTongyi 字段名是 `model_name`
@@ -230,11 +242,12 @@ def _build_tongyi(config: AppConfig, temperature: float) -> Any:
         raise LLMError("缺少 DASHSCOPE_API_KEY（请在 .env 中配置，或设置 LLM_PROVIDER=mock）")
 
     fields = set(getattr(ChatTongyi, "model_fields", {}) or {})
+    selected = (model_name or config.model or "").strip() or "qwen-plus"
     kwargs: Dict[str, Any] = {"dashscope_api_key": config.api_key}
     if "model_name" in fields:
-        kwargs["model_name"] = config.model
+        kwargs["model_name"] = selected
     elif "model" in fields:  # pragma: no cover - 兼容旧版本
-        kwargs["model"] = config.model
+        kwargs["model"] = selected
     if "max_retries" in fields:
         kwargs["max_retries"] = max(0, config.llm_max_retries)
 
@@ -242,11 +255,11 @@ def _build_tongyi(config: AppConfig, temperature: float) -> Any:
     model_kwargs: Dict[str, Any] = {"temperature": max(0.0, min(float(temperature), 2.0))}
     if "model_kwargs" in fields:
         kwargs["model_kwargs"] = model_kwargs
-    logger.debug("ChatTongyi 初始化：model=%s temperature=%s", config.model, temperature)
+    logger.debug("ChatTongyi 初始化：model=%s temperature=%s", selected, temperature)
     return ChatTongyi(**kwargs)
 
 
-def _build_openai(config: AppConfig, temperature: float) -> Any:
+def _build_openai(config: AppConfig, temperature: float, *, model_name: Optional[str] = None) -> Any:
     try:
         from langchain_openai import ChatOpenAI
     except ImportError as exc:
@@ -255,8 +268,9 @@ def _build_openai(config: AppConfig, temperature: float) -> Any:
         ) from exc
     if not config.api_key:
         raise LLMError("缺少 api_key（OpenAI 兼容服务的密钥）")
+    selected = (model_name or config.model or "").strip()
     kwargs: Dict[str, Any] = {
-        "model": config.model,
+        "model": selected,
         "temperature": temperature,
         "api_key": config.api_key,
         "timeout": config.llm_timeout,
@@ -270,19 +284,24 @@ def _build_openai(config: AppConfig, temperature: float) -> Any:
 def build_chat_model(config: AppConfig, *, task: str = "default", temperature: float = 0.2) -> Any:
     """按配置构造聊天模型实例。
 
-    task 目前只用于日志与 Mock 分流；真实模型下不同任务只影响 temperature。
+    辅助任务（intent/profile/plan/evidence/reflect）可用 fast_model 小模型加速；
+    recommend/finalize 等质量敏感任务仍使用主模型。
     """
     provider = (config.llm_provider or "tongyi").lower()
     started = time.perf_counter()
+    model_name = model_for_task(config, task)
     if provider == "mock":
         model = MockChatModel(model="mock", temperature=temperature)
     elif provider == "tongyi":
-        model = _build_tongyi(config, temperature)
+        model = _build_tongyi(config, temperature, model_name=model_name)
     elif provider == "openai":
-        model = _build_openai(config, temperature)
+        model = _build_openai(config, temperature, model_name=model_name)
     else:
         raise LLMError(f"不支持的 LLM_PROVIDER: {provider}")
-    logger.debug("模型构建完成 task=%s provider=%s 耗时=%.2fs", task, provider, time.perf_counter() - started)
+    logger.debug(
+        "模型构建完成 task=%s provider=%s model=%s 耗时=%.2fs",
+        task, provider, model_name, time.perf_counter() - started,
+    )
     return model
 
 

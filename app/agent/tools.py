@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 from datetime import datetime
@@ -15,11 +17,27 @@ from urllib.parse import urlparse
 import httpx
 
 from .config import AppConfig
+from .query_cache import TTLCache
 from .rag import RAGSystem, get_rag_system
 
 logger = logging.getLogger("art_mentor.tools")
 
 BOCHA_SEARCH_URL = "https://api.bocha.cn/v1/web-search"
+
+#: 进程内检索结果缓存（web/local 共用；TTL 由 config.search_cache_ttl 控制）
+_SEARCH_CACHE = TTLCache(max_entries=1024)
+
+
+def _cache_key(prefix: str, query: str, **params: Any) -> str:
+    """按「规范化查询词 + 检索参数」生成缓存键。"""
+    normalized = re.sub(r"\s+", " ", (query or "").strip().lower())
+    payload = json.dumps({"q": normalized, **params}, ensure_ascii=False, sort_keys=True, default=str)
+    return f"{prefix}:{hashlib.sha1(payload.encode('utf-8')).hexdigest()}"
+
+
+def clear_search_cache() -> None:
+    """清空检索缓存（知识库增删改后调用，避免读到旧结果）。"""
+    _SEARCH_CACHE.clear()
 
 
 # --------------------------------------------------------------------------- #
@@ -109,10 +127,21 @@ def web_search(
             "hits": 0,
             "error": "已配置为离线模式（WEB_SEARCH_PROVIDER=offline）",
         }
+    fetch_count = count or config.web_search_count
+    cache_ttl = float(getattr(config, "search_cache_ttl", 0) or 0)
+    cache_key = _cache_key("web", query, provider=provider, count=fetch_count)
+    if cache_ttl > 0:
+        cached = _SEARCH_CACHE.get(cache_key)
+        if isinstance(cached, dict) and "records" in cached:
+            stats = dict(cached.get("stats") or {})
+            stats["cache_hit"] = True
+            stats["elapsed_ms"] = int((datetime.now() - started).total_seconds() * 1000)
+            return list(cached.get("records") or []), stats
+
     records = bocha_search(
         query,
         api_key=config.bocha_api_key,
-        count=count or config.web_search_count,
+        count=fetch_count,
         timeout=float(config.llm_timeout),
     )
     stats = {
@@ -120,8 +149,16 @@ def web_search(
         "ok": bool(records),
         "hits": len(records),
         "elapsed_ms": int((datetime.now() - started).total_seconds() * 1000),
+        "cache_hit": False,
         "error": "" if records else "未取得结果（额度、网络或关键词问题）",
     }
+    # 只缓存有结果的查询：空结果可能是临时网络/额度问题，不应固化
+    if records and cache_ttl > 0:
+        _SEARCH_CACHE.set(
+            cache_key,
+            {"records": records, "stats": {k: v for k, v in stats.items() if k != "elapsed_ms"}},
+            ttl=cache_ttl,
+        )
     return records, stats
 
 
@@ -150,8 +187,29 @@ def knowledge_base_search(
     system = rag or get_rag_system(config)
     if system is None:
         return [], {"ok": False, "hits": 0, "error": "RAG 未初始化"}
+    fetch_limit = limit or config.rag_top_k
+    cache_ttl = float(getattr(config, "search_cache_ttl", 0) or 0)
+    cache_key = _cache_key(
+        "local",
+        query,
+        limit=fetch_limit,
+        year=year,
+        batch=batch,
+        province=province,
+        category=category,
+        use_embedding=bool(use_embedding),
+        backend=getattr(system, "backend", ""),
+    )
+    if cache_ttl > 0:
+        cached = _SEARCH_CACHE.get(cache_key)
+        if isinstance(cached, dict) and "records" in cached:
+            stats = dict(cached.get("stats") or {})
+            stats["cache_hit"] = True
+            stats["elapsed_ms"] = int((datetime.now() - started).total_seconds() * 1000)
+            return list(cached.get("records") or []), stats
+
     records = system.search(
-        query, limit or config.rag_top_k,
+        query, fetch_limit,
         year=year, batch=batch, province=province, category=category,
         use_embedding=use_embedding,
     )
@@ -160,8 +218,15 @@ def knowledge_base_search(
         "ok": bool(records),
         "hits": len(records),
         "elapsed_ms": int((datetime.now() - started).total_seconds() * 1000),
+        "cache_hit": False,
         "error": "" if records else "知识库未命中（可能尚未灌库）",
     }
+    if records and cache_ttl > 0:
+        _SEARCH_CACHE.set(
+            cache_key,
+            {"records": records, "stats": {k: v for k, v in stats.items() if k != "elapsed_ms"}},
+            ttl=cache_ttl,
+        )
     return records, stats
 
 
@@ -279,6 +344,7 @@ __all__ = [
     "bocha_search",
     "web_search",
     "knowledge_base_search",
+    "clear_search_cache",
     "estimate_comprehensive_score",
     "default_search_plan",
     "COMPREHENSIVE_RULES",
