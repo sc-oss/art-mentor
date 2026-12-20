@@ -180,7 +180,7 @@ def _make_summary_fn(config: AppConfig) -> Callable[[str, List[Dict[str, str]]],
             for item in history
         ]
         system_prompt = (
-            "你是对话压缩引擎。请把艺术生志愿填报助手的多轮对话压缩成客观摘要，"
+            "你是对话压缩引擎。请把鲸导师的多轮对话压缩成客观摘要，"
             "保留考生画像、分数位次、偏好、结论与待办，不要编造未出现的信息。"
         )
         user_prompt = (

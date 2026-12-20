@@ -16,7 +16,7 @@ ROOT_DIR = Path(__file__).resolve().parents[3]
 class AppSettings(BaseSettings):
     """服务级设置（不再重复定义 Agent 配置项）。"""
 
-    app_name: str = "art-mentor · 艺术生志愿填报助手"
+    app_name: str = "art-mentor · 鲸导师"
     app_version: str = "0.1.0"
     app_env: str = "development"
     host: str = "0.0.0.0"

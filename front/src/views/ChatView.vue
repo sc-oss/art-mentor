@@ -75,7 +75,9 @@ const backendOnline = computed(() => health.value?.status === 'ok')
 const welcomeGreeting = computed(() => {
   const province = profileDraft.value.province
   const category = profileDraft.value.category
-  return province && category ? `你好，${province}的${category}考生` : '有什么可以帮你的？'
+  return province && category
+    ? `你好，${province}的${category}考生，我是鲸导师`
+    : '你好，我是鲸导师，有什么可以帮你的？'
 })
 
 /** 扩展性问题：基于最后一条带推荐卡片的回答生成，历史会话也能显示 */
@@ -563,8 +565,8 @@ onBeforeUnmount(() => {
           <span></span><span></span><span></span>
         </button>
         <div class="chat-topbar-title">
-          <span class="chat-topbar-logo">艺</span>
-          <span>艺术生志愿填报助手</span>
+          <span class="chat-topbar-logo">鲸</span>
+          <span>鲸导师</span>
         </div>
         <div class="chat-topbar-right">
           <span class="chat-status" :class="{ online: backendOnline }">
@@ -578,10 +580,10 @@ onBeforeUnmount(() => {
         <div class="chat-column">
           <!-- 空会话欢迎区 -->
           <section v-if="messages.length === 0" class="chat-welcome" aria-label="开始对话">
-            <div class="chat-welcome-mark" aria-hidden="true">艺</div>
+            <div class="chat-welcome-mark" aria-hidden="true">鲸</div>
             <h1>{{ welcomeGreeting }}</h1>
             <p class="chat-welcome-sub">
-              告诉我你的分数、科类与意向专业，我可以帮你查分数线、算综合分、做冲稳保志愿规划。
+              把分数、科类与意向专业告诉鲸导师，我来帮你查分数线、算综合分、做冲稳保志愿规划。
             </p>
             <div class="chat-suggestions">
               <button

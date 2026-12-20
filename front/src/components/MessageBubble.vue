@@ -44,7 +44,7 @@ const disclaimerHtml = computed(() =>
 <template>
   <div class="message-entry">
     <article class="message-row" :class="isUser ? 'role-user' : 'role-assistant'">
-      <div class="avatar" aria-hidden="true">{{ isUser ? '你' : 'AI' }}</div>
+      <div class="avatar" aria-hidden="true">{{ isUser ? '你' : '鲸' }}</div>
       <div class="message-body">
         <div
           v-if="displayContent"

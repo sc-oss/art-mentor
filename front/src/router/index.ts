@@ -13,7 +13,7 @@ const router = createRouter({
       path: '/',
       name: 'chat',
       component: () => import('@/views/ChatView.vue'),
-      meta: { title: '用户端 · 志愿填报助手' },
+      meta: { title: '鲸导师' },
     },
     {
       path: '/admin',
@@ -23,7 +23,7 @@ const router = createRouter({
       path: '/admin/knowledge',
       name: 'admin-knowledge',
       component: () => import('@/views/KnowledgeView.vue'),
-      meta: { title: '管理端 · 知识库' },
+      meta: { title: '鲸导师 · 管理端' },
     },
     {
       path: '/:pathMatch(.*)*',

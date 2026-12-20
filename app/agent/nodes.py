@@ -814,7 +814,7 @@ class VolunteerNodes:
             logger.warning("闲聊回复生成失败：%s", exc)
         if not answer:
             answer = (
-                "你好，我是艺愿。随时可以聊，也随时可以把你的省份、科类、文化课与统考成绩告诉我，"
+                "你好，我是鲸导师。随时可以聊，也随时可以把你的省份、科类、文化课与统考成绩告诉我，"
                 "我帮你把志愿梯度排一版。"
             )
         answer = _CITATION_MARKER_RE.sub("", answer).strip()

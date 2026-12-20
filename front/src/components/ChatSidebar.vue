@@ -125,10 +125,10 @@ onBeforeUnmount(() => {
     <!-- 顶栏：品牌 + 关闭（移动端） -->
     <div class="rm-sidebar-head">
       <div class="rm-brand">
-        <span class="rm-brand-mark" aria-hidden="true">艺</span>
+        <span class="rm-brand-mark" aria-hidden="true">鲸</span>
         <div class="rm-brand-text">
-          <strong>艺术志愿助手</strong>
-          <span>Art Mentor</span>
+          <strong>鲸导师</strong>
+          <span>Whale Mentor</span>
         </div>
       </div>
       <button

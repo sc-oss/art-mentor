@@ -69,7 +69,7 @@ defineExpose({ focus })
         :value="modelValue"
         :disabled="streaming"
         rows="1"
-        placeholder="说说你的分数、科类和意向专业"
+        placeholder="说说你的分数、科类和意向专业（如湖南美术生）"
         aria-label="输入你的志愿填报问题"
         @input="onInput"
         @keydown.enter.exact.prevent="onSubmit"
