@@ -8,6 +8,7 @@ import { markdownToHtml } from '@/utils/markdown'
 
 const props = defineProps<{
   message: UiMessage
+  userAvatar?: string
 }>()
 
 const isUser = computed(() => props.message.role === 'user')
@@ -44,7 +45,10 @@ const disclaimerHtml = computed(() =>
 <template>
   <div class="message-entry">
     <article class="message-row" :class="isUser ? 'role-user' : 'role-assistant'">
-      <div class="avatar" aria-hidden="true">{{ isUser ? '你' : '鲸' }}</div>
+      <div class="avatar" aria-hidden="true">
+        <img v-if="isUser && userAvatar" :src="userAvatar" alt="" />
+        <template v-else>{{ isUser ? '你' : '鲸' }}</template>
+      </div>
       <div class="message-body">
         <div
           v-if="displayContent"

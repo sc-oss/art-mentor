@@ -8,6 +8,10 @@ import type { MetaOptions, StudentProfile } from '@/types'
 
 /** 表单草稿：全部为字符串，便于 v-model 绑定 */
 export interface ProfileDraft {
+  /** 用户昵称（仅本地个性化展示，不随考生画像发送） */
+  name: string
+  /** 用户头像 data URL（仅本地展示） */
+  avatar: string
   province: string
   category: string
   culture_score: string
@@ -24,6 +28,8 @@ export interface SessionDraft {
 }
 
 export const EMPTY_PROFILE_DRAFT: ProfileDraft = {
+  name: '',
+  avatar: '',
   province: '',
   category: '',
   culture_score: '',
@@ -64,6 +70,8 @@ function toNumberString(value: unknown): string {
 export function profileToDraft(profile: StudentProfile | null | undefined): ProfileDraft {
   if (!profile) return { ...EMPTY_PROFILE_DRAFT }
   return {
+    name: typeof profile.name === 'string' ? profile.name : '',
+    avatar: typeof profile.avatar === 'string' ? profile.avatar : '',
     province: typeof profile.province === 'string' ? profile.province : '',
     category: typeof profile.category === 'string' ? profile.category : '',
     culture_score: toNumberString(profile.culture_score),

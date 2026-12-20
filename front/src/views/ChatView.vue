@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { RouterLink } from 'vue-router'
 
 import { ApiError, fetchHealth, fetchHistory, fetchOptions, resetThread, streamChat } from '@/api/client'
 import ChatSidebar from '@/components/ChatSidebar.vue'
@@ -71,13 +70,11 @@ const composerRef = ref<InstanceType<typeof Composer> | null>(null)
 
 const backendOnline = computed(() => health.value?.status === 'ok')
 
-/** 空会话时的问候语：有画像时带上省份/科类 */
+/** 空会话时的问候语：优先使用用户设置的名称 */
 const welcomeGreeting = computed(() => {
-  const province = profileDraft.value.province
-  const category = profileDraft.value.category
-  return province && category
-    ? `你好，${province}的${category}考生，我是鲸导师`
-    : '你好，我是鲸导师，有什么可以帮你的？'
+  const name = profileDraft.value.name.trim()
+  if (name) return `你好，${name}，我是鲸导师`
+  return '你好，我是鲸导师，有什么可以帮你的？'
 })
 
 /** 扩展性问题：基于最后一条带推荐卡片的回答生成，历史会话也能显示 */
@@ -572,7 +569,6 @@ onBeforeUnmount(() => {
           <span class="chat-status" :class="{ online: backendOnline }">
             <i></i>{{ backendOnline ? '已连接' : '未连接' }}
           </span>
-          <RouterLink class="chat-admin-link" to="/admin/knowledge">管理端</RouterLink>
         </div>
       </header>
 
@@ -608,6 +604,7 @@ onBeforeUnmount(() => {
               v-for="message in messages"
               :key="message.id"
               :message="message"
+              :user-avatar="profileDraft.avatar"
             />
 
             <PhaseTimeline
@@ -762,24 +759,6 @@ onBeforeUnmount(() => {
 
 .chat-status.online i {
   background: var(--tone-bao);
-}
-
-.chat-admin-link {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-soft);
-  text-decoration: none;
-  padding: 5px 10px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--surface);
-  transition: var(--transition);
-  white-space: nowrap;
-}
-
-.chat-admin-link:hover {
-  color: var(--indigo-700);
-  border-color: var(--border-strong);
 }
 
 .chat-scroll {
@@ -953,10 +932,6 @@ onBeforeUnmount(() => {
 
   .chat-status {
     font-size: 11px;
-  }
-
-  .chat-admin-link {
-    padding: 4px 8px;
   }
 }
 </style>
