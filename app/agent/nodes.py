@@ -34,6 +34,7 @@ from .scores import (
     majors_matching_category,
     query_admission_scores,
 )
+from .scoring import get_province_formula, supported_provinces
 from .state import VolunteerState, merge_unique
 from .tools import (
     default_search_plan,
@@ -97,6 +98,65 @@ def rule_intent(query: str) -> tuple[bool, str, float]:
         return False, "属于问候或闲聊", 0.8
     # 与艺考无关的短句（如「今天心情不好」）交给模型判断，规则给弱相关
     return False, "未命中志愿填报关键词", 0.5
+
+
+# --------------------------------------------------------------------------- #
+# 规则兜底：区分「求推荐」与「政策/规则咨询」
+# --------------------------------------------------------------------------- #
+RECOMMEND_HINTS = (
+    "推荐", "帮我选", "选校", "择校", "哪些学校", "哪些院校", "什么学校", "什么院校",
+    "哪些大学", "什么大学", "哪个学校", "哪个院校", "冲稳保", "排一下", "排一版",
+    "志愿方案", "志愿表", "报志愿", "填报志愿", "怎么填志愿", "报考哪些学校",
+    "报哪些学校", "录取概率", "保底", "帮我排", "能上哪", "能报哪", "适合报",
+    "适合我的学校", "选大学",
+)
+CONSULT_HINTS = (
+    "怎么折算", "如何折算", "折算公式", "折算方法", "折算比例", "计算公式", "怎么计算",
+    "怎么算", "如何算", "各占多少", "占多少", "比例", "公式", "是什么", "什么是",
+    "什么意思", "怎么理解", "如何理解", "怎么解释", "需要什么条件", "有什么条件",
+    "什么条件", "有哪些要求", "有什么要求", "怎么填", "如何填", "有哪些批次",
+    "平行志愿", "征集志愿", "投档规则", "录取规则", "多少分能上", "分数线是多少",
+    "录取分数线", "政策", "规则", "区别", "哪个好", "哪个更好", "怎么选专业",
+    "选哪个专业", "好就业", "就业前景", "就业方向", "学什么",
+)
+_CATEGORY_ALIASES = (
+    ("美术与设计类", ("美术与设计类", "美术类", "美术")),
+    ("音乐类", ("音乐类", "音乐")),
+    ("舞蹈类", ("舞蹈类", "舞蹈")),
+    ("表(导)演类", ("表(导)演类", "表导类", "表演类", "表演", "导演", "编导")),
+    ("播音与主持类", ("播音与主持类", "播音", "主持")),
+    ("书法类", ("书法类", "书法")),
+)
+_SCORE_HINT_RE = re.compile(r"(?<!\d)\d{2,3}(?!\d)")
+
+
+def rule_needs_recommendation(query: str, category: str = "") -> bool:
+    """判断是否需要生成院校推荐；政策/折算/规则类问题返回 False。"""
+    text = query or ""
+    if any(keyword in text for keyword in RECOMMEND_HINTS):
+        return True
+    if any(keyword in text for keyword in CONSULT_HINTS):
+        return False
+    if category in {"政策咨询", "分数折算", "专业选择"}:
+        return False
+    if category in {"院校推荐", "志愿填报"}:
+        return True
+    return True
+
+
+def _rule_consult_profile(query: str) -> Dict[str, str]:
+    """从咨询类问题里规则提取省份/科类，避免为了这点信息白等一次画像模型。"""
+    text = query or ""
+    result: Dict[str, str] = {}
+    for province in supported_provinces():
+        if province and province in text:
+            result["province"] = province
+            break
+    for category, aliases in _CATEGORY_ALIASES:
+        if any(alias in text for alias in aliases):
+            result["category"] = category
+            break
+    return result
 
 
 def _profile_core_complete(profile: Dict[str, Any]) -> bool:
@@ -425,16 +485,33 @@ class VolunteerNodes:
             confidence = rule_confidence
 
         route = "volunteer" if related else "chitchat"
-        logger.info("意图判定 route=%s category=%s reason=%s", route, category, reason)
+        need_recommend = bool(related and rule_needs_recommendation(query, category))
+        if related and not need_recommend and category in {"志愿填报", "院校推荐"}:
+            category = (
+                "分数折算"
+                if any(keyword in query for keyword in ("折算", "综合分", "公式", "占比", "各占"))
+                else "政策咨询"
+            )
+        logger.info(
+            "意图判定 route=%s category=%s need_recommend=%s reason=%s",
+            route, category, need_recommend, reason,
+        )
         self._emit(
             config,
-            {"type": "route", "route": route, "category": category, "reason": reason},
+            {
+                "type": "route",
+                "route": route,
+                "category": category,
+                "reason": reason,
+                "need_recommend": need_recommend,
+            },
         )
         return {
             "route": route,
             "intent_category": category,
             "intent_reason": reason,
             "intent_confidence": max(0.0, min(1.0, confidence)),
+            "need_recommend": need_recommend,
             "messages": [HumanMessage(content=query)] if query else [],
             "phase": "intent_done",
         }
@@ -507,9 +584,22 @@ class VolunteerNodes:
         if isinstance(request_profile, dict):
             merged.update({key: value for key, value in request_profile.items() if value not in (None, "")})
 
+        consult_mode = not bool(state.get("need_recommend", True))
+        if consult_mode:
+            for key, value in _rule_consult_profile(query).items():
+                if not merged.get(key):
+                    merged[key] = value
+
         # 3) 规则优先：核心字段已齐且输入无冲突时，直接使用合并后的画像，不调用模型
+        #    咨询类问题只需要省份/科类；若查询不带分数，没必要为了补分数等一次画像模型
+        skip_profile_llm = (
+            consult_mode
+            and bool(merged.get("province"))
+            and bool(merged.get("category"))
+            and not _SCORE_HINT_RE.search(query)
+        )
         payload: Dict[str, Any] = {}
-        if _profile_needs_llm(merged, query):
+        if not skip_profile_llm and _profile_needs_llm(merged, query):
             payload, _raw = self._call(
                 "profile",
                 "已有画像（JSON）：\n"
@@ -596,20 +686,34 @@ class VolunteerNodes:
         except (TypeError, ValueError) as exc:
             logger.debug("位次补全失败：%s", exc)
 
-        missing = _clean_str_list(payload.get("missing"), 5)
-        if not missing:
+        if consult_mode:
+            # 咨询类问题不追问分数，只补省份/科类
             missing = [
                 field
                 for field, key in (
                     ("省份", "province"),
                     ("科类", "category"),
-                    ("文化课成绩", "culture_score"),
                 )
                 if merged.get(key) in (None, "", [], {})
             ]
-        questions = _clean_str_list(payload.get("questions"), 3)
-        if not questions:
-            questions = [f"请补充你的{field}，这样推荐会更准。" for field in missing[:3]]
+            questions: List[str] = []
+            if missing:
+                questions = [f"请补充你的{'、'.join(missing)}，我才能给出对应的折算/政策口径。"]
+        else:
+            missing = _clean_str_list(payload.get("missing"), 5)
+            if not missing:
+                missing = [
+                    field
+                    for field, key in (
+                        ("省份", "province"),
+                        ("科类", "category"),
+                        ("文化课成绩", "culture_score"),
+                    )
+                    if merged.get(key) in (None, "", [], {})
+                ]
+            questions = _clean_str_list(payload.get("questions"), 3)
+            if not questions:
+                questions = [f"请补充你的{field}，这样推荐会更准。" for field in missing[:3]]
 
         if self.config.enable_memory and self.memory is not None and merged:
             try:
@@ -1319,19 +1423,28 @@ class VolunteerNodes:
 
     # ================================================================== 10. 撰写
     def finalize(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
-        """最终答复：把 SQL 结构化推荐与 RAG+Web 整合证据一起交给模型生成。
+        """最终答复：推荐模式下基于 SQL 推荐 + 证据作答；咨询模式下只答政策/折算/规则。
 
-        即使两路检索都没命中证据，也仍会基于 SQL 推荐与画像作答（证据为空只是少了外部
-        佐证）；模型不可用时回退到确定性的 `_compose_answer`。
+        即使两路检索都没命中证据，也会按模式作答；模型不可用时回退到确定性的
+        `_compose_answer`（推荐 / 咨询各有模板）。
         """
-        self._phase(config, "finalize", "正在综合成绩与证据，生成建议…")
+        need_recommend = bool(state.get("need_recommend", True))
+        self._phase(
+            config,
+            "finalize",
+            "正在综合成绩与证据，生成建议…" if need_recommend else "正在整理政策与折算口径…",
+        )
         answer = ""
         model = None
         stream_failed = False
-        system_prompt = task_prompt("finalize")
-        user_prompt = self._finalize_user_prompt(state)
+        system_prompt = task_prompt("finalize" if need_recommend else "finalize_consult")
+        user_prompt = (
+            self._finalize_user_prompt(state)
+            if need_recommend
+            else self._finalize_consult_prompt(state)
+        )
         try:
-            model = self._llm("finalize", 0.2)
+            model = self._llm("finalize_consult" if not need_recommend else "finalize", 0.2)
             chunks: List[str] = []
             for delta in stream_text(model, system_prompt, user_prompt):
                 if not delta:
@@ -1391,6 +1504,52 @@ class VolunteerNodes:
             f"信息缺口：{json.dumps(gaps, ensure_ascii=False)}\n\n"
             "请输出最终答复（Markdown）。"
         )
+
+    def _formula_context(self, state: VolunteerState) -> str:
+        """政策咨询涉及综合分折算时，把已核实的官方口径直接交给模型/兜底文案。"""
+        query = str(state.get("query") or "")
+        formula_keywords = (
+            "折算", "综合分", "公式", "占比", "各占", "比例", "怎么算", "如何算", "计算",
+        )
+        if not any(keyword in query for keyword in formula_keywords):
+            return ""
+        profile = state.get("profile") or {}
+        province = str(profile.get("province") or "").strip()
+        category = str(profile.get("category") or "").strip() or None
+        if not province:
+            return "未识别到省份；综合分折算口径按省份和科类不同，需要先确认省份（以及科类/年份）。"
+        spec = get_province_formula(province, category)
+        if not spec:
+            return f"未配置 {province} 的综合分折算公式，请以该省当年艺术类招生工作实施办法为准。"
+        return (
+            f"{province} {category or '默认类别'}：{spec['label']}；"
+            f"文化成绩权重 {spec['culture'] * 100:.0f}%、"
+            f"专业统考权重 {spec['province'] * 100:.0f}%；"
+            f"{spec['note']}；结果保留 {spec['decimals']} 位小数。"
+        )
+
+    def _finalize_consult_prompt(self, state: VolunteerState) -> str:
+        """咨询模式的上下文：问题 + 画像 + 官方折算口径 + 整合证据。"""
+        profile = state.get("profile") or {}
+        evidence_pool = state.get("evidence_pool") or []
+        fusion = str(state.get("fusion") or "")
+        gaps = state.get("gaps") or []
+        formula_context = self._formula_context(state)
+        parts = [
+            f"考生问题：{state.get('query', '')}",
+            f"考生画像：{json.dumps(profile, ensure_ascii=False)}",
+        ]
+        if formula_context:
+            parts.append(f"【综合分折算口径（系统已核实的配置）】\n{formula_context}")
+        parts.extend(
+            [
+                f"【RAG+Web 整合证据】\n{self._format_evidence_pool_for_prompt(evidence_pool) or '（无）'}",
+                f"证据概览：{fusion or '（无）'}",
+                f"信息缺口：{json.dumps(gaps, ensure_ascii=False)}",
+                "请直接回答用户问题（Markdown）。",
+            ]
+        )
+        return "\n\n".join(parts)
 
     @staticmethod
     def _format_recommendations_for_prompt(recommendations: Dict[str, Any]) -> str:
@@ -1543,8 +1702,52 @@ class VolunteerNodes:
                 ranges[key] = (min(scores), max(scores))
         return ranges
 
+    def _compose_consult_answer(self, state: VolunteerState) -> str:
+        """咨询模式兜底：有官方折算口径就精确回答，否则用证据要点/提示补充。"""
+        formula = self._formula_context(state)
+        if formula:
+            profile = state.get("profile") or {}
+            estimate = profile.get("comprehensive_estimate") or {}
+            comprehensive = profile.get("comprehensive_score")
+            if comprehensive in (None, "") and estimate and not estimate.get("deprecated"):
+                comprehensive = estimate.get("comprehensive_score")
+            lines: List[str] = ["### 综合分折算", "", f"- {formula}", ""]
+            if comprehensive not in (None, ""):
+                lines.append(f"- 按你的分数，综合分约 **{self._fmt_score(comprehensive)} 分**。")
+            else:
+                lines.append("- 把你的文化课成绩和统考成绩发我，我可以直接按这个公式帮你算。")
+            lines.extend(
+                [
+                    "",
+                    "> 折算口径以生源省当年艺术类招生工作实施办法与官方公布为准。",
+                ]
+            )
+            return "\n".join(lines).strip()
+
+        evidence_pool = state.get("evidence_pool") or []
+        lines = ["### 解答", ""]
+        shown = 0
+        for item in evidence_pool[:3]:
+            claim = str(
+                item.get("claim") or item.get("note") or item.get("summary") or ""
+            ).strip()
+            if claim:
+                lines.append(f"- {claim[:240]}")
+                shown += 1
+        if not shown:
+            lines.append("- 目前没有检索到足够明确的权威口径，请补充省份、科类、年份后再问。")
+        lines.extend(
+            [
+                "",
+                "> 政策与分数口径请以省级招生考试机构及院校当年公布的信息为准。",
+            ]
+        )
+        return "\n".join(lines).strip()
+
     def _compose_answer(self, state: VolunteerState) -> str:
-        """拼给考生看的简短 Markdown：成绩分析 + 志愿建议概览。"""
+        """拼给考生看的简短 Markdown：推荐模式=成绩分析+志愿建议；咨询模式=纯解答。"""
+        if not bool(state.get("need_recommend", True)):
+            return self._compose_consult_answer(state)
         profile = state.get("profile") or {}
         recommendations = state.get("recommendations") or {}
         summary = str(state.get("recommendation_summary") or "")

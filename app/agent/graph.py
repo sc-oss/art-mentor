@@ -14,7 +14,8 @@
 
 说明：
   * `plan` 并行扇出到 `web_search` 与 `local_rag`（同一 superstep），两者在 `fuse` 汇聚；
-  * `recommend` 之后若仍有信息缺口且未达 `max_iterations`，走 `reflect` 补搜一轮；
+  * `fuse` 之后：求推荐（need_recommend=true）走 `recommend`，政策/折算/规则咨询直接进 `finalize`；
+  * `recommend` 之后若仍有信息缺口且未达 `max_iterations`，走 `reflect` 补搜一轮（默认关闭）；
   * 循环由 `reflect` 的 iteration+1 与 `route_after_recommend` 共同收敛。
 """
 
@@ -90,6 +91,11 @@ def route_after_intent(state: VolunteerState) -> str:
     return "chitchat" if str(state.get("route") or "") == "chitchat" else "volunteer"
 
 
+def route_after_fuse(state: VolunteerState) -> str:
+    """证据融合后：求推荐走 recommend；政策/折算/规则咨询直接进 finalize。"""
+    return "recommend" if bool(state.get("need_recommend", True)) else "finalize"
+
+
 def route_after_recommend(state: VolunteerState) -> str:
     """是否还需要补一轮检索。"""
     needs_more = bool(state.get("needs_more"))
@@ -133,7 +139,11 @@ def build_graph(nodes: VolunteerNodes, checkpointer: Optional[Any] = None) -> An
     workflow.add_edge("web_search", "fuse")
     workflow.add_edge("local_rag", "fuse")
 
-    workflow.add_edge("fuse", "recommend")
+    workflow.add_conditional_edges(
+        "fuse",
+        route_after_fuse,
+        {"recommend": "recommend", "finalize": "finalize"},
+    )
     workflow.add_conditional_edges(
         "recommend",
         route_after_recommend,
@@ -148,4 +158,4 @@ def build_graph(nodes: VolunteerNodes, checkpointer: Optional[Any] = None) -> An
     return compiled
 
 
-__all__ = ["build_graph", "route_after_intent", "route_after_recommend"]
+__all__ = ["build_graph", "route_after_intent", "route_after_fuse", "route_after_recommend"]

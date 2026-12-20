@@ -270,6 +270,9 @@ export interface RouteEvent {
   type: 'route'
   route: 'volunteer' | 'chitchat'
   reason: string
+  category?: string
+  /** 本次是否需要生成院校推荐；政策/折算咨询为 false */
+  need_recommend?: boolean
 }
 
 export interface PhaseEvent {

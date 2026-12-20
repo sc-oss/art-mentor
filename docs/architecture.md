@@ -49,7 +49,7 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
       superstep 3: plan
       superstep 4: web_search ∥ local_rag     ← 同一 superstep，真正的并行
       superstep 5: fuse                        ← 两条入边都满足才执行，故只执行一次
-      superstep 6: recommend
+      superstep 6: recommend（仅 need_recommend=true）或直接 finalize（政策/折算咨询）
       superstep 7: finalize（默认直通；仅 ENABLE_REFLECT=true 时可能走 reflect）
       （若开启 reflect：回到 superstep 4，但 iteration+1，直到达到 max_iterations）
 ⑥ 每个节点 emit phase/timing 事件（timing 含 elapsed_ms）→ SSE 下发
@@ -87,14 +87,15 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | `web_search` | search_plan | 博查检索（默认限定 2026 日期范围）→ 结构化证据（可信度分级） | `web_evidence` `retrieval_stats` `web_search_trace` | 空结果继续跑 |
 | `local_rag` | search_plan | 本地知识库检索 → 结构化证据 | `local_evidence` `retrieval_stats` `local_rag_trace` | 向量不可用退关键词检索 |
 | `fuse` | 两路证据 | 去重、按可靠性/相关度排序、规则审计、建 source_index（确定性，不调 LLM） | `evidence_pool` `source_index` `audit_flags` `gaps` | 无证据时返回固定缺口提示 |
-| `recommend` | 画像（+证据） | 产出冲/稳/保三档结构化建议；意图专业优先/过滤、证据校验（每档至少 3 条）；结构化成功时直接返回，否则回落到模型 | `recommendations` `recommendation_summary` `recommendation_source` `eligibility` `needs_more` | 无证据→给"需补充信息"文案 |
+| `recommend` | 画像（+证据） | 仅 `need_recommend=true` 时执行：产出冲/稳/保三档结构化建议；意图专业优先/过滤、证据校验（每档至少 3 条）；结构化成功时直接返回，否则回落到模型 | `recommendations` `recommendation_summary` `recommendation_source` `eligibility` `needs_more` | 无证据→给"需补充信息"文案 |
 | `reflect` | gaps | 针对缺口生成补充检索计划（默认关闭，`ENABLE_REFLECT=true` 才启用） | `supplementary_queries` `iteration+1` | 用规则计划补位 |
-| `finalize` | 画像 + SQL 推荐 + 证据池 | 流式把 SQL 推荐与 RAG+Web 证据交给 LLM，生成成绩分析 + 志愿建议概览 | `answer` | 流式失败→一次性重试→`_compose_answer`；证据为空也照常作答 |
+| `finalize` | 画像 + 推荐/证据 | 流式生成答复：推荐模式用 `FINALIZE_SYSTEM`（成绩分析 + 志愿建议）；咨询模式用 `FINALIZE_CONSULT_SYSTEM`（直接答政策/折算，不出现冲稳保和院校列表） | `answer` | 流式失败→一次性重试→`_compose_answer`；咨询模式兜底 `_compose_consult_answer` |
 
 **最终答复口径**（2026-12 调整）：回答只保留「成绩分析」（综合分/折算口径、文化/统考、资格线）与
 「志愿建议」概览（冲/稳/保数量与参考投档线区间），**不包含本地知识库内容，不带 `[WEB]/[LOC]` 引用，
 不生成「参考资料」，也不展示「链路 / 命中数」**；详细院校在下方「志愿建议 · 共 N 条」的冲/稳/保三档中展示。
 `source_index` 与 `sources` 仍保留在后端状态/接口中，便于调试，但前端消息气泡不再展示。
+**咨询类问题分流（2026-12 调整）**：`intent` 在判定相关后额外产出 `need_recommend`。政策、综合分折算、规则、院校/专业条件、专业选择类问题为 `false`，`fuse` 后直接进入 `finalize`（不执行 `recommend`，推荐列表为空，前端不显示卡片）；"推荐/帮我选/冲稳保/志愿方案/哪些学校"等仍走推荐。咨询模式的 finalize 使用 `FINALIZE_CONSULT_SYSTEM`；涉及综合分折算时会把 `scoring.py` 中已核实的官方口径（如湖南美术与设计类：文化×30% + 专业×70%）放进 prompt，避免模型编造。
 `finalize` 会把「SQL 结构化推荐」与「RAG+Web 整合后的证据池」一起交给模型生成答复；即便两路检索都没有证据，仍基于 SQL 与画像作答；证据只用于修正事实与风险判断，不产生引用标记。
 
 **稳健性 / 可观测（2026-12 调整）**：应用启动时在后台线程预热 Agent 运行时（`ensure_ready` + embedding 探测），不阻塞启动，同时消除首个请求的初始化等待；补搜默认关闭（`ENABLE_REFLECT=false`）。每个图节点执行完成后通过 SSE 发出 `{"type":"timing","node":...,"elapsed_ms":...}`，并写结构化日志 `node_timing {...}`（含 `thread_id`、`iteration`；失败含 `error`；节点 ≥5s / 请求 ≥15s 标 `slow=true`）；请求结束另有 `node=total` 的端到端耗时。`finalize` 改为流式：逐段 SSE 发出 `{"type":"answer_delta","delta":"..."}`，结束时 `final` 事件仍带完整答案（前端收到 delta 后实时渲染，收到 final 后以完整答案覆盖）。

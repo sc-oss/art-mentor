@@ -56,6 +56,8 @@ const phaseIndex = ref(0)
 const phaseTotal = ref(0)
 
 const followUps = ref<string[]>([])
+/** 本轮是否需要生成院校推荐（政策/折算咨询为 false） */
+const needRecommend = ref(true)
 
 let abortController: AbortController | null = null
 let messageSeq = 0
@@ -193,6 +195,21 @@ function buildFollowUps(source: {
   const province = source.profile?.province ?? profileDraft.value.province
   const category = source.profile?.category ?? profileDraft.value.category
   const scope = `${province ?? ''}${category ?? ''}` || '本省'
+  if (!needRecommend.value) {
+    // 政策/折算咨询：不要出现「重排推荐」「这些院校学费」之类无卡片的追问
+    const consultFallbacks = [
+      `${scope}本科批的文化/专业控制线是多少？`,
+      `${scope}平行志愿的投档规则是什么？`,
+      '征集志愿是什么时候，怎么填？',
+      '文化课和专业课成绩怎么一起算？',
+    ]
+    for (const text of consultFallbacks) {
+      if (chips.length >= 3) break
+      if (!chips.includes(text)) chips.push(text)
+    }
+    followUps.value = chips.slice(0, 3)
+    return
+  }
   const fallbacks = [
     `${scope}的综合分是怎么折算的？文化课和专业课各占多少？`,
     '帮我把上面的推荐按录取概率从高到低重排一遍。',
@@ -340,6 +357,7 @@ async function send() {
 
   errorMessage.value = ''
   followUps.value = []
+  needRecommend.value = true
   resetTimeline()
   composerText.value = ''
 
@@ -389,6 +407,9 @@ async function send() {
     await streamChat(
       payload,
       {
+        onRoute: (event) => {
+          needRecommend.value = event.need_recommend !== false
+        },
         onStatus: (event) => {
           phaseMessage.value = event.message || phaseMessage.value
           timelineVisible.value = true

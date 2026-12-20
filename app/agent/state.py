@@ -40,6 +40,8 @@ class VolunteerState(TypedDict, total=False):
     intent_category: str
     intent_reason: str
     intent_confidence: float
+    #: 是否需要生成冲/稳/保院校推荐；政策、折算、规则咨询为 False
+    need_recommend: bool
 
     # ---- 考生画像 ----
     profile: Dict[str, Any]
@@ -118,6 +120,7 @@ def create_initial_state(
         "intent_category": "",
         "intent_reason": "",
         "intent_confidence": 0.0,
+        "need_recommend": True,
         "profile": {},
         "profile_missing": [],
         "follow_up_questions": [],

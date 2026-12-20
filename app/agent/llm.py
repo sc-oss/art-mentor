@@ -143,6 +143,14 @@ _MOCK_CHITCHAT_REPLY = (
     "我就能帮你排一版冲稳保的院校专业梯度。"
 )
 
+_MOCK_CONSULT_ANSWER = """### 综合分折算
+
+湖南美术与设计类：综合成绩 = 文化成绩×30% + 专业统考成绩×70%。文化课占 30%，专业统考占 70%；专业统考成绩使用原始分（满分 300），不做 750 折算，结果保留 1 位小数。
+
+> 折算口径以生源省当年艺术类招生工作实施办法与官方公布为准。
+"""
+
+
 _MOCK_FINAL_ANSWER = """### 成绩分析
 
 - 综合分：**71.2 分**（文化课(百分制)×0.5 + 专业(百分制)×0.5）
@@ -179,6 +187,8 @@ class MockChatModel:
             return _MOCK_CHITCHAT_REPLY
         if task == "finalize":
             return _MOCK_FINAL_ANSWER
+        if task == "finalize_consult":
+            return _MOCK_CONSULT_ANSWER
         if task == "intent":
             # 让 Mock 尊重规则引擎的初判，否则「你好呀」这类输入会被误判为志愿填报
             prompt = "\n".join(
