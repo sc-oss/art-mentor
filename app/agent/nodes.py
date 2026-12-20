@@ -38,6 +38,7 @@ from .scores import (
 )
 from .scoring import get_province_formula, supported_provinces
 from .state import VolunteerState, merge_unique
+from .text_clean import strip_citation_markers
 from .tools import (
     default_search_plan,
     estimate_comprehensive_score,
@@ -167,8 +168,7 @@ _CATEGORY_ALIASES = (
     ("书法类", ("书法类", "书法")),
 )
 _SCORE_HINT_RE = re.compile(r"(?<!\d)\d{2,3}(?!\d)")
-#: 闲聊回复里偶发的内部引用标记（如 (WEB1_1-1)），不面向用户展示
-_CITATION_MARKER_RE = re.compile(r"[（(]?(?:WEB|LOC)[0-9A-Za-z_\-]+[）)]?")
+
 
 
 def _route_decision(
@@ -817,7 +817,7 @@ class VolunteerNodes:
                 "你好，我是鲸导师。随时可以聊，也随时可以把你的省份、科类、文化课与统考成绩告诉我，"
                 "我帮你把志愿梯度排一版。"
             )
-        answer = _CITATION_MARKER_RE.sub("", answer).strip()
+        answer = strip_citation_markers(answer).strip()
         return {
             "answer": answer,
             "answer_markdown": answer,
@@ -1752,6 +1752,8 @@ class VolunteerNodes:
         answer = (answer or "").strip()
         if not answer:
             answer = self._compose_answer(state)
+        # 双保险：即使模型把证据编号写进正文，也绝不向用户展示内部参考资料 ID
+        answer = strip_citation_markers(answer).strip()
         result: Dict[str, Any] = {
             "answer": answer,
             "answer_markdown": answer,
@@ -1776,10 +1778,10 @@ class VolunteerNodes:
         profile = state.get("profile") or {}
         eligibility = state.get("eligibility") or {}
         recommendations = state.get("recommendations") or {}
-        summary = str(state.get("recommendation_summary") or "")
+        summary = strip_citation_markers(str(state.get("recommendation_summary") or ""))
         evidence_pool = state.get("evidence_pool") or []
         audit_flags = state.get("audit_flags") or []
-        fusion = str(state.get("fusion") or "")
+        fusion = strip_citation_markers(str(state.get("fusion") or ""))
         gaps = state.get("gaps") or []
         rank_info = {
             "province_rank": profile.get("province_rank"),
@@ -1794,7 +1796,7 @@ class VolunteerNodes:
             f"推荐摘要：{summary or '（无）'}\n\n"
             f"【RAG+Web 整合证据】\n{self._format_evidence_pool_for_prompt(evidence_pool) or '（无）'}\n"
             f"证据概览：{fusion or '（无）'}\n"
-            f"审计提示：{json.dumps(audit_flags, ensure_ascii=False)}\n"
+            f"审计提示：{strip_citation_markers(json.dumps(audit_flags, ensure_ascii=False))}\n"
             f"信息缺口：{json.dumps(gaps, ensure_ascii=False)}\n\n"
             "请输出最终答复（Markdown）。"
         )
@@ -1826,7 +1828,7 @@ class VolunteerNodes:
         """咨询模式的上下文：问题 + 画像 + 官方折算口径 + 整合证据。"""
         profile = state.get("profile") or {}
         evidence_pool = state.get("evidence_pool") or []
-        fusion = str(state.get("fusion") or "")
+        fusion = strip_citation_markers(str(state.get("fusion") or ""))
         gaps = state.get("gaps") or []
         formula_context = self._formula_context(state)
         parts = [
@@ -1855,7 +1857,7 @@ class VolunteerNodes:
             else "（无）"
         )
         evidence_pool = state.get("evidence_pool") or []
-        fusion = str(state.get("fusion") or "")
+        fusion = strip_citation_markers(str(state.get("fusion") or ""))
         gaps = state.get("gaps") or []
         parts = [
             f"考生问题：{state.get('query', '')}",
@@ -1884,15 +1886,16 @@ class VolunteerNodes:
                     f"- {labels[key]}｜{item.get('college', '')}｜{item.get('major', '')}"
                     f"｜{item.get('refer_score', '')}{reason}{risk}"
                 )
-        return "\n".join(lines) if lines else "（无）"
+        return strip_citation_markers("\n".join(lines)) if lines else "（无）"
 
     @staticmethod
     def _format_evidence_pool_for_prompt(evidence_pool: Sequence[Dict[str, Any]]) -> str:
         lines: List[str] = []
         for item in evidence_pool:
+            claim = strip_citation_markers(item.get("claim", ""))
+            # 不把 source_id（WEB1_1-2 / LOC1_1-1）暴露给模型，避免模型照抄进正文
             lines.append(
-                f"- [{item.get('source_id', '')}]（{item.get('support_level', '中')}/"
-                f"{item.get('reliability', '未知')}）{item.get('claim', '')}"
+                f"- （{item.get('support_level', '中')}/{item.get('reliability', '未知')}）{claim}"
             )
         return "\n".join(lines) if lines else "（无）"
 
@@ -2095,7 +2098,7 @@ class VolunteerNodes:
             return self._compose_consult_answer(state)
         profile = state.get("profile") or {}
         recommendations = state.get("recommendations") or {}
-        summary = str(state.get("recommendation_summary") or "")
+        summary = strip_citation_markers(str(state.get("recommendation_summary") or ""))
         eligibility = state.get("eligibility") or {}
         lines: List[str] = ["### 成绩分析", ""]
 

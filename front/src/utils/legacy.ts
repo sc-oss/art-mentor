@@ -137,9 +137,23 @@ function stripAuditParagraphs(text: string): string {
   return kept.join('\n\n')
 }
 
+/** 去掉回复里的内部证据编号（WEB1_1-2 / LOC1_1-1），旧历史消息也一并清理 */
+export function stripCitationIds(raw: string): string {
+  let text = raw ?? ''
+  text = text.replace(
+    /[（(\[【]?\s*(?:WEB|LOC)[0-9A-Za-z_-]+(?:\s*[、,，/]\s*(?:WEB|LOC)[0-9A-Za-z_-]+)*\s*[）)\]】]?/g,
+    '',
+  )
+  text = text.replace(/[（(]\s*[、,，/]*\s*[）)]/g, '')
+  text = text.replace(/[ \t]+([，。！？；：,.!?;:])/g, '$1')
+  text = text.replace(/[ \t]{2,}/g, ' ')
+  return text
+}
+
 export function sanitizeLegacyAnswer(raw: string): string {
-  const text = raw ?? ''
-  if (!isLegacyAnswer(text)) return text
+  const original = raw ?? ''
+  const text = stripCitationIds(original)
+  if (!isLegacyAnswer(original)) return text
 
   // 1) 先去掉「参考资料」到文末
   let output = text.replace(/\n*#{1,4}\s*参考资料[\s\S]*$/, '')
