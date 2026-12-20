@@ -7,9 +7,10 @@ import json
 import logging
 from typing import Any, AsyncIterator, Dict
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
+from app.backend.auth import device_user_id
 from app.backend.schemas import (
     ChatRequest,
     ChatResponse,
@@ -38,12 +39,13 @@ def _to_response(result: Dict[str, Any]) -> ChatResponse:
 
 
 @router.post("/stream", summary="流式对话（SSE）")
-async def stream(request: ChatRequest) -> StreamingResponse:
+async def stream(request: ChatRequest, http_request: Request) -> StreamingResponse:
     """以 SSE 逐事件下发执行过程。
 
     事件类型：status / route / phase / profile / sources / recommendation / final / error / done
     每条事件的格式为 `data: {json}\\n\\n`。
     """
+    request.user_id = device_user_id(http_request, request.user_id)
     service = get_chat_service()
 
     async def event_stream() -> AsyncIterator[str]:
@@ -62,7 +64,8 @@ async def stream(request: ChatRequest) -> StreamingResponse:
 
 
 @router.post("/run", response_model=ChatResponse, summary="一次性对话（非流式）")
-async def run(request: ChatRequest) -> ChatResponse:
+async def run(request: ChatRequest, http_request: Request) -> ChatResponse:
+    request.user_id = device_user_id(http_request, request.user_id)
     service = get_chat_service()
     try:
         result = await asyncio.to_thread(service.run, request)
@@ -74,20 +77,27 @@ async def run(request: ChatRequest) -> ChatResponse:
 
 @router.get("/history", response_model=HistoryResponse, summary="获取会话历史")
 async def history(
+    http_request: Request,
     thread_id: str = Query(min_length=1, max_length=64),
     user_id: str = Query(default="default_user", min_length=1, max_length=64),
     tenant_id: str = Query(default="default_tenant", min_length=1, max_length=64),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> HistoryResponse:
     service = get_chat_service()
+    effective_user = device_user_id(http_request, user_id)
     result = await asyncio.to_thread(
-        service.history, thread_id=thread_id, user_id=user_id, tenant_id=tenant_id, limit=limit
+        service.history,
+        thread_id=thread_id,
+        user_id=effective_user,
+        tenant_id=tenant_id,
+        limit=limit,
     )
     return HistoryResponse(**result)
 
 
 @router.post("/reset", response_model=ResetResponse, summary="清空指定会话")
-async def reset(request: ResetRequest) -> ResetResponse:
+async def reset(request: ResetRequest, http_request: Request) -> ResetResponse:
+    request.user_id = device_user_id(http_request, request.user_id)
     service = get_chat_service()
     cleared = await asyncio.to_thread(
         service.reset,
@@ -100,12 +110,16 @@ async def reset(request: ResetRequest) -> ResetResponse:
 
 @router.get("/profile", response_model=ProfileResponse, summary="获取考生画像")
 async def profile(
-    user_id: str = Query(min_length=1, max_length=64),
+    http_request: Request,
+    user_id: str = Query(default="default_user", min_length=1, max_length=64),
     tenant_id: str = Query(default="default_tenant", min_length=1, max_length=64),
 ) -> ProfileResponse:
     service = get_chat_service()
-    data = await asyncio.to_thread(service.profile, user_id=user_id, tenant_id=tenant_id)
-    return ProfileResponse(user_id=user_id, profile=data or {})
+    effective_user = device_user_id(http_request, user_id)
+    data = await asyncio.to_thread(
+        service.profile, user_id=effective_user, tenant_id=tenant_id
+    )
+    return ProfileResponse(user_id=effective_user, profile=data or {})
 
 
 __all__ = ["router"]

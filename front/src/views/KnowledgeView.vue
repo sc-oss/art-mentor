@@ -4,7 +4,10 @@ import { RouterLink } from 'vue-router'
 
 import {
   ApiError,
+  adminLogin,
+  adminLogout,
   deleteKnowledgeDocument,
+  fetchAdminMe,
   fetchKnowledgeDocuments,
   fetchKnowledgeJobs,
   fetchKnowledgeStats,
@@ -101,6 +104,14 @@ const searchDone = ref(false)
 
 const deletingId = ref('')
 
+/* 管理员登录 */
+const adminChecked = ref(false)
+const adminUser = ref('')
+const loginUsername = ref('admin')
+const loginPassword = ref('')
+const loginError = ref('')
+const loggingIn = ref(false)
+
 let pollTimer: number | null = null
 let hadActive = false
 
@@ -170,6 +181,16 @@ function errorText(error: unknown): string {
   return String(error)
 }
 
+/** 接口返回 401 时清理管理员状态，让页面回到登录框。 */
+function isAuthError(error: unknown): boolean {
+  if (error instanceof ApiError && error.status === 401) {
+    adminUser.value = ''
+    loginError.value = '登录已失效，请重新登录'
+    return true
+  }
+  return false
+}
+
 function sourceTypeLabel(value: unknown): string {
   const key = String(value ?? '')
   return SOURCE_TYPE_LABELS[key] ?? key ?? '—'
@@ -217,6 +238,7 @@ async function loadStats(): Promise<void> {
     stats.value = await fetchKnowledgeStats()
     statsError.value = ''
   } catch (error) {
+    if (isAuthError(error)) return
     statsError.value = errorText(error)
   }
 }
@@ -226,6 +248,7 @@ async function loadJobs(): Promise<void> {
     jobs.value = await fetchKnowledgeJobs(20)
     jobsError.value = ''
   } catch (error) {
+    if (isAuthError(error)) return
     jobsError.value = errorText(error)
   }
 }
@@ -237,6 +260,7 @@ async function loadDocuments(): Promise<void> {
     documents.value = response.documents
     docsError.value = ''
   } catch (error) {
+    if (isAuthError(error)) return
     docsError.value = errorText(error)
   } finally {
     docsLoading.value = false
@@ -249,6 +273,7 @@ async function refreshAll(): Promise<void> {
 }
 
 async function tick(): Promise<void> {
+  if (!adminUser.value) return
   await loadJobs()
   if (activeJobs.value > 0) {
     hadActive = true
@@ -341,6 +366,7 @@ async function submitUpload(): Promise<void> {
     uploadForm.title = ''
     await loadJobs()
   } catch (error) {
+    if (isAuthError(error)) return
     uploadError.value = errorText(error)
   } finally {
     uploading.value = false
@@ -365,6 +391,7 @@ async function removeDocument(doc: KnowledgeDocumentItem): Promise<void> {
     await deleteKnowledgeDocument(doc.doc_id)
     await Promise.all([loadDocuments(), loadStats(), loadJobs()])
   } catch (error) {
+    if (isAuthError(error)) return
     docsError.value = errorText(error)
   } finally {
     deletingId.value = ''
@@ -385,6 +412,7 @@ async function runSearch(): Promise<void> {
     searchResults.value = response.results
     searchDone.value = true
   } catch (error) {
+    if (isAuthError(error)) return
     searchError.value = errorText(error)
     searchResults.value = []
   } finally {
@@ -393,11 +421,62 @@ async function runSearch(): Promise<void> {
 }
 
 /* ------------------------------------------------------------------ */
-/* 生命周期                                                             */
+/* 管理员登录与生命周期                                                 */
 /* ------------------------------------------------------------------ */
 
+async function checkAuth(): Promise<void> {
+  try {
+    const me = await fetchAdminMe()
+    if (me.authenticated) {
+      adminUser.value = me.username || 'admin'
+      loginError.value = ''
+      await refreshAll()
+    } else {
+      adminUser.value = ''
+    }
+  } catch {
+    adminUser.value = ''
+  } finally {
+    adminChecked.value = true
+  }
+}
+
+async function handleLogin(): Promise<void> {
+  loginError.value = ''
+  const username = loginUsername.value.trim()
+  if (!username || !loginPassword.value) {
+    loginError.value = '请输入账号和密码'
+    return
+  }
+  loggingIn.value = true
+  try {
+    const result = await adminLogin(username, loginPassword.value)
+    adminUser.value = result.username || username
+    loginPassword.value = ''
+    await refreshAll()
+  } catch (error) {
+    loginError.value = errorText(error)
+  } finally {
+    loggingIn.value = false
+  }
+}
+
+async function handleLogout(): Promise<void> {
+  try {
+    await adminLogout()
+  } catch {
+    /* 退出失败也清理本地登录态 */
+  }
+  adminUser.value = ''
+  loginPassword.value = ''
+  loginError.value = ''
+  stats.value = null
+  jobs.value = []
+  documents.value = []
+}
+
 onMounted(async () => {
-  await refreshAll()
+  await checkAuth()
   pollTimer = window.setInterval(() => {
     void tick()
   }, 2000)
@@ -423,12 +502,51 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <nav class="admin-nav" aria-label="页面导航">
+        <span v-if="adminUser" class="admin-user">管理员：{{ adminUser }}</span>
+        <button v-if="adminUser" class="nav-btn" type="button" @click="handleLogout">
+          退出登录
+        </button>
         <RouterLink class="nav-link" to="/admin/knowledge">知识库</RouterLink>
         <RouterLink class="nav-link" to="/">返回用户端</RouterLink>
       </nav>
     </header>
 
-    <section class="stats-grid" aria-label="知识库状态">
+    <p v-if="!adminChecked" class="login-hint">正在校验登录状态…</p>
+
+    <section v-else-if="!adminUser" class="card login-card" aria-label="管理员登录">
+      <header class="card-head">
+        <h2>管理员登录</h2>
+        <p>知识库上传、删除与检索管理仅限管理员访问，请使用账号密码登录。</p>
+      </header>
+      <form class="login-form" @submit.prevent="handleLogin">
+        <label class="login-field">
+          <span>账号</span>
+          <input
+            v-model.trim="loginUsername"
+            type="text"
+            autocomplete="username"
+            autocapitalize="off"
+            spellcheck="false"
+            required
+          />
+        </label>
+        <label class="login-field">
+          <span>密码</span>
+          <input
+            v-model="loginPassword"
+            type="password"
+            autocomplete="current-password"
+            required
+          />
+        </label>
+        <p v-if="loginError" class="error-text">{{ loginError }}</p>
+        <button class="login-submit" type="submit" :disabled="loggingIn">
+          {{ loggingIn ? '登录中…' : '登录' }}
+        </button>
+      </form>
+    </section>
+
+    <section v-show="!!adminUser" class="stats-grid" aria-label="知识库状态">
       <article v-for="card in statCards" :key="card.label" class="stat-card">
         <p class="stat-label">{{ card.label }}</p>
         <strong class="stat-value">{{ card.value }}</strong>
@@ -437,7 +555,7 @@ onBeforeUnmount(() => {
       <p v-if="statsError" class="error-text">状态获取失败：{{ statsError }}</p>
     </section>
 
-    <div class="admin-grid">
+    <div v-show="!!adminUser" class="admin-grid">
       <div class="left-col">
         <!-- 上传 -->
         <section class="card">
@@ -1203,6 +1321,92 @@ onBeforeUnmount(() => {
   color: var(--text-soft);
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.admin-user {
+  display: inline-flex;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.nav-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 10px 16px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.nav-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--indigo-700);
+}
+
+.login-hint {
+  margin: 28px 0;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.login-card {
+  max-width: 460px;
+  margin: 28px auto;
+}
+
+.login-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 18px;
+}
+
+.login-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-soft);
+}
+
+.login-field input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+}
+
+.login-field input:focus {
+  outline: 2px solid var(--indigo-300);
+  outline-offset: 1px;
+}
+
+.login-submit {
+  align-self: flex-start;
+  padding: 10px 22px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: var(--indigo-600);
+  color: #fff;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.login-submit:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 @media (max-width: 640px) {

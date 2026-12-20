@@ -20,9 +20,19 @@ import type {
   StreamEvent,
   UserProfileResponse,
 } from '@/types'
+import { loadSession } from '@/utils/storage'
 
 /** 后端基址：留空以走 vite 代理 */
 export const API_BASE = ''
+
+/**
+ * 设备匿名身份：把 localStorage 里持久化的 userId 带给后端。
+ * 后端首次会用签名 Cookie 绑定该 ID，之后以 Cookie 为准。
+ */
+function deviceHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const userId = loadSession().userId
+  return userId ? { ...extra, 'X-Device-Id': userId } : extra
+}
 
 /** 一次拉取的健康检查超时（毫秒） */
 const HEALTH_TIMEOUT_MS = 8000
@@ -57,7 +67,8 @@ async function readError(response: Response): Promise<string> {
 async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     method: 'GET',
-    headers: { Accept: 'application/json' },
+    headers: deviceHeaders({ Accept: 'application/json' }),
+    credentials: 'include',
     signal,
   })
   if (!response.ok) {
@@ -69,7 +80,8 @@ async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
 async function postJson<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: deviceHeaders({ 'Content-Type': 'application/json', Accept: 'application/json' }),
+    credentials: 'include',
     body: JSON.stringify(body),
     signal,
   })
@@ -90,7 +102,8 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
   signal?.addEventListener('abort', onOuterAbort)
   try {
     const response = await fetch(`${API_BASE}/health`, {
-      headers: { Accept: 'application/json' },
+      headers: deviceHeaders({ Accept: 'application/json' }),
+      credentials: 'include',
       signal: controller.signal,
     })
     if (!response.ok) {
@@ -208,7 +221,8 @@ export async function streamChat(
 ): Promise<void> {
   const response = await fetch(`${API_BASE}/api/v1/chat/stream`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+    headers: deviceHeaders({ 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
+    credentials: 'include',
     body: JSON.stringify(payload),
     signal,
   })
@@ -336,7 +350,8 @@ export async function uploadKnowledge(
 ): Promise<KnowledgeJob> {
   const response = await fetch(`${API_BASE}/api/v1/knowledge/upload`, {
     method: 'POST',
-    headers: { Accept: 'application/json' },
+    headers: deviceHeaders({ Accept: 'application/json' }),
+    credentials: 'include',
     body: formData,
     signal,
   })
@@ -375,7 +390,8 @@ export async function deleteKnowledgeDocument(
     `${API_BASE}/api/v1/knowledge/documents/${encodeURIComponent(docId)}`,
     {
       method: 'DELETE',
-      headers: { Accept: 'application/json' },
+      headers: deviceHeaders({ Accept: 'application/json' }),
+      credentials: 'include',
       signal,
     },
   )
@@ -383,6 +399,36 @@ export async function deleteKnowledgeDocument(
     throw new ApiError(await readError(response), response.status)
   }
   return (await response.json()) as KnowledgeDeleteResponse
+}
+
+/* ------------------------------------------------------------------ */
+/* 8c. 管理员登录                                                       */
+/* ------------------------------------------------------------------ */
+
+export interface AdminMeResponse {
+  authenticated: boolean
+  username: string
+}
+
+export interface AdminLoginResponse {
+  ok: boolean
+  username: string
+}
+
+export function fetchAdminMe(signal?: AbortSignal): Promise<AdminMeResponse> {
+  return getJson<AdminMeResponse>('/api/v1/admin/me', signal)
+}
+
+export function adminLogin(
+  username: string,
+  password: string,
+  signal?: AbortSignal,
+): Promise<AdminLoginResponse> {
+  return postJson<AdminLoginResponse>('/api/v1/admin/login', { username, password }, signal)
+}
+
+export function adminLogout(signal?: AbortSignal): Promise<{ ok: boolean }> {
+  return postJson<{ ok: boolean }>('/api/v1/admin/logout', {}, signal)
 }
 
 /* ------------------------------------------------------------------ */

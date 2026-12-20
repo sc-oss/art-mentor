@@ -105,6 +105,8 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 
 **速度优化（2026-12 调整）**：`intent` 高置信时直接用规则结果、`profile` 核心字段齐全且输入无分数/位次冲突时跳过抽取、`plan` 用 `default_search_plan()` 规则生成；未命中规则的辅助任务走 `fast_model`（默认 `qwen-flash`，本机 `qwen-turbo` 未开通）；web/local 单通道内多检索词并发执行（`search_max_workers`，默认 3）；检索结果进程内缓存（`search_cache_ttl`，默认 1800s，知识库增删后自动清空）。
 
+**轻量鉴权（2026-12 调整）**：用户端按设备区分——浏览器首次请求用 `X-Device-Id` 绑定签名 HttpOnly Cookie `art_mentor_device`，后续以 Cookie 为准（避免所有设备共用 `u1`）；管理端通过 `/api/v1/admin/login` 账号密码登录，`/api/v1/knowledge/*` 全部要求管理员会话；账号密码与 `AUTH_SECRET` 从 `.env` 读取。这是 MVP 级方案（设备可被清除/伪造、未接入正式账号体系），生产环境应替换为宿主统一登录。
+
 ---
 
 ## 4. 文件职责速查

@@ -26,11 +26,21 @@ from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv(ROOT_DIR / ".env")
 
-from fastapi import FastAPI  # noqa: E402
+from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
+from app.backend.auth import (  # noqa: E402
+    DEVICE_COOKIE,
+    DEVICE_TTL_SECONDS,
+    cookie_secure,
+    make_device_token,
+    new_device_user_id,
+    normalize_device_user_id,
+    verify_device_token,
+)
 from app.backend.config import AppSettings  # noqa: E402
 from app.backend.router import (  # noqa: E402
+    admin_router,
     chat_router,
     health_router,
     knowledge_router,
@@ -89,7 +99,33 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    secure_cookie = cookie_secure()
+
+    @application.middleware("http")
+    async def device_identity_middleware(request: Request, call_next):
+        """给每个浏览器/设备签发匿名用户 Cookie，避免所有设备共用 u1。"""
+        uid = verify_device_token(request.cookies.get(DEVICE_COOKIE, "")) or ""
+        new_token = ""
+        if not uid:
+            candidate = normalize_device_user_id(request.headers.get("X-Device-Id", ""))
+            uid = candidate or new_device_user_id()
+            new_token = make_device_token(uid)
+        request.state.device_user_id = uid
+        response = await call_next(request)
+        if new_token:
+            response.set_cookie(
+                key=DEVICE_COOKIE,
+                value=new_token,
+                max_age=DEVICE_TTL_SECONDS,
+                httponly=True,
+                samesite="lax",
+                secure=secure_cookie,
+                path="/",
+            )
+        return response
+
     application.include_router(health_router)
+    application.include_router(admin_router)
     application.include_router(chat_router)
     application.include_router(knowledge_router)
     application.include_router(meta_router)

@@ -6,8 +6,9 @@ import asyncio
 import logging
 from typing import List
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 
+from app.backend.auth import require_admin
 from app.backend.schemas import (
     IngestRequest,
     IngestResponse,
@@ -22,7 +23,11 @@ from app.backend.service.knowledge_service import MAX_UPLOAD_BYTES
 
 logger = logging.getLogger("art_mentor.router.knowledge")
 
-router = APIRouter(prefix="/api/v1/knowledge", tags=["knowledge"])
+router = APIRouter(
+    prefix="/api/v1/knowledge",
+    tags=["knowledge"],
+    dependencies=[Depends(require_admin)],
+)
 
 
 @router.get("/stats", response_model=KnowledgeStatsResponse, summary="知识库状态")

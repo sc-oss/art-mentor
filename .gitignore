@@ -40,6 +40,8 @@ data/corpus_hunan/
 
 # 管理后台上传的文档（运行期数据，不纳入版本库）
 data/uploads/
+# 未配置 AUTH_SECRET 时自动生成的 Cookie 签名密钥
+data/.auth_secret
 
 # --- 前端 ---
 front/node_modules/

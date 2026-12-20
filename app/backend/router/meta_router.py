@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import asyncio
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 
+from app.backend.auth import device_user_id
 from app.backend.config import AppSettings
 from app.backend.schemas import MetaOptionsResponse, ProfileResponse
 from app.backend.service import get_chat_service
@@ -61,13 +62,17 @@ async def options() -> MetaOptionsResponse:
 
 @profile_router.get("/profile", response_model=ProfileResponse, summary="读取考生画像")
 async def profile(
-    user_id: str = Query(min_length=1, max_length=64),
+    http_request: Request,
+    user_id: str = Query(default="default_user", min_length=1, max_length=64),
     tenant_id: str = Query(default="default_tenant", min_length=1, max_length=64),
 ) -> ProfileResponse:
     """与 `GET /api/v1/chat/profile` 等价（保留两条路径以兼容不同调用方）。"""
     service = get_chat_service()
-    data = await asyncio.to_thread(service.profile, user_id=user_id, tenant_id=tenant_id)
-    return ProfileResponse(user_id=user_id, profile=data or {})
+    effective_user = device_user_id(http_request, user_id)
+    data = await asyncio.to_thread(
+        service.profile, user_id=effective_user, tenant_id=tenant_id
+    )
+    return ProfileResponse(user_id=effective_user, profile=data or {})
 
 
 __all__ = [

@@ -25,6 +25,11 @@ class AppSettings(BaseSettings):
     config_path: str = str(ROOT_DIR / "config.json")
     log_level: str = "INFO"
     reload: bool = False
+    #: 管理端登录账号密码（ADMIN_PASSWORD 为空时管理端登录禁用）
+    admin_username: str = "admin"
+    admin_password: str = ""
+    #: Cookie 签名密钥；留空时自动生成并持久化到 data/.auth_secret
+    auth_secret: str = ""
 
     model_config = SettingsConfigDict(
         env_file=str(ROOT_DIR / ".env"),

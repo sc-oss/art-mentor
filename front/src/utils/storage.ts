@@ -145,19 +145,37 @@ export function saveProfileDraft(draft: ProfileDraft): void {
   }
 }
 
+function newDeviceUserId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `dev-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
+  }
+  return `dev-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
+}
+
+function newThreadId(): string {
+  return `t-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+}
+
 export function loadSession(): SessionDraft {
   const fallback: SessionDraft = {
-    userId: 'u1',
-    threadId: `t-${Date.now().toString(36)}`,
+    userId: newDeviceUserId(),
+    threadId: newThreadId(),
   }
   if (typeof localStorage === 'undefined') return fallback
   const stored = safeParse<Partial<SessionDraft>>(localStorage.getItem(STORAGE_KEYS.session))
-  if (!stored) return fallback
-  return {
+  if (!stored) {
+    saveSession(fallback)
+    return fallback
+  }
+  const session: SessionDraft = {
     userId: typeof stored.userId === 'string' && stored.userId ? stored.userId : fallback.userId,
     threadId:
       typeof stored.threadId === 'string' && stored.threadId ? stored.threadId : fallback.threadId,
   }
+  if (session.userId !== stored.userId || session.threadId !== stored.threadId) {
+    saveSession(session)
+  }
+  return session
 }
 
 export function saveSession(session: SessionDraft): void {
