@@ -63,6 +63,7 @@ NODE_LABELS: Dict[str, str] = {
     "recommend": "志愿推荐",
     "finalize": "撰写建议",
     "reflect": "补充检索",
+    "clarify": "需求确认",
 }
 
 NODE_ORDER = ["intent", "profile", "plan", "web_search", "local_rag", "fuse", "recommend", "finalize"]
@@ -122,8 +123,7 @@ CONSULT_HINTS = (
     "选哪个专业", "好就业", "就业前景", "就业方向", "学什么", "怎么选",
     "录取概率", "能不能上", "能上本科", "能报本科", "能上吗", "能报吗",
     "有机会", "有希望", "录取机会", "能不能被录取", "能被录取", "稳不稳",
-    "机会大吗", "需要多少分", "多少分", "考什么", "这些院校", "这些学校",
-    "这些大学", "这些专业组", "刚才推荐", "上面推荐",
+    "机会大吗", "需要多少分", "多少分", "考什么",
 )
 #: 明确否定推荐 / 只问规则的说法（优先于“推荐”等肯定词）
 _NEGATE_RECOMMEND_RE = re.compile(
@@ -139,6 +139,18 @@ _CONTRAST_RECOMMEND_RE = re.compile(
     r"(?:但|但是|不过|只|仅|还是|仍然|依然)[^。！？；\n]{0,6}"
     r"(?:推荐|要|想要|只要)[^。！？；\n]{0,10}(?:冲|稳|保|院校|学校|专业组)"
 )
+#: 指代上一轮推荐的表达
+_CONTEXT_REF_RE = re.compile(
+    r"(?:上面|上述|刚才|刚刚|前面|之前)[^。！？；\n]{0,8}(?:推荐|院校|学校|大学|专业组)"
+    r"|(?:这些|那些)(?:院校|学校|大学|专业组)|其中|刚(?:才)?推荐|你推荐"
+)
+#: 基于上一轮卡片要求重新生成/调整推荐的动作
+_FOLLOWUP_ACTION_RE = re.compile(
+    r"重排|重新排|再排|换一版|换一批|换几所|再推荐|再给我|补充几所|加几所|重新推荐"
+    r"|调整.{0,4}梯度|再来一版|重新给|重新选|再筛"
+)
+#: 规则层无法确定时调用 LLM 分类器的最低置信度
+ROUTER_CONFIDENCE_THRESHOLD = 0.8
 _CATEGORY_ALIASES = (
     ("美术与设计类", ("美术与设计类", "美术类", "美术")),
     ("音乐类", ("音乐类", "音乐")),
@@ -150,85 +162,100 @@ _CATEGORY_ALIASES = (
 _SCORE_HINT_RE = re.compile(r"(?<!\d)\d{2,3}(?!\d)")
 
 
-def rule_route_decision(query: str, category: str = "") -> Dict[str, Any]:
-    """规则路由决策（P0）。
+def _route_decision(
+    mode: str, confidence: float, signals: Sequence[str], *, source: str
+) -> Dict[str, Any]:
+    return {
+        "response_mode": mode,
+        "confidence": float(confidence),
+        "signals": list(signals),
+        "source": source,
+    }
 
-    返回 `need_recommend` / `confidence` / `signals` / `source`。判断顺序：
-    1. 转折后仍有明确推荐动作（如“不要推荐保底，只推荐冲”）→ 推荐；
-    2. 明确否定推荐 / 只问规则 → 咨询（不推荐）；
-    3. 明确推荐词 → 推荐；
-    4. 明确咨询词 → 咨询；
-    5. 意图分类 → 咨询类/推荐类；
-    6. 无法判断 → 保守不推荐（低置信度），避免误出卡片。
 
-    注意：默认不推荐是为了防误推；后续可把低置信度接到 `clarify` 追问。
+def rule_route_decision(
+    query: str,
+    category: str = "",
+    *,
+    previous_response_mode: str = "",
+    previous_has_recommendations: bool = False,
+) -> Dict[str, Any]:
+    """规则路由（P1）：返回 response_mode/confidence/signals/source。
+
+    高置信度规则直接给出 recommend/consult/followup；无法确定时返回
+    response_mode=clarify、confidence=0.0、signals=[uncertain]，由 intent
+    调用 LLM 分类器（若最终仍低置信度则落到 clarify 追问）。
+
+    规则顺序：
+      1. 否定推荐 / 只问规则 → consult
+      2. 转折后明确推荐 → recommend
+      3. 上一轮有推荐卡片时的上下文继承：
+         - 重排/再推荐/换一版 → recommend
+         - 指代上一轮卡片（这些院校/上面的推荐/其中…）→ followup
+      4. 明确推荐词 → recommend
+      5. 明确咨询词 → consult
+      6. 无上下文却使用指代 → 不猜，交给 LLM/澄清
+      7. 意图分类兜底（政策/折算/专业选择→consult；院校推荐/志愿填报→recommend）
+      8. 仍无法判断 → clarify（低置信度，后续追问）
     """
     text = (query or "").strip()
     if not text:
-        return {
-            "need_recommend": False,
-            "confidence": 0.2,
-            "signals": ["empty_query"],
-            "source": "rule",
-        }
+        return _route_decision("clarify", 0.2, ["empty_query"], source="rule")
 
     if _CONTRAST_RECOMMEND_RE.search(text):
-        return {
-            "need_recommend": True,
-            "confidence": 0.9,
-            "signals": ["contrast_recommend"],
-            "source": "rule",
-        }
+        return _route_decision(
+            "recommend", 0.9, ["contrast_recommend"], source="rule"
+        )
     if _NEGATE_RECOMMEND_RE.search(text) or _ONLY_CONSULT_RE.search(text):
-        return {
-            "need_recommend": False,
-            "confidence": 0.95,
-            "signals": ["negate_or_only_consult"],
-            "source": "rule",
-        }
+        return _route_decision(
+            "consult", 0.95, ["negate_or_only_consult"], source="rule"
+        )
+
+    # 上下文继承优先于泛化的“推荐”关键词，避免“上面推荐里哪所…”被当成再次推荐
+    if previous_has_recommendations:
+        if _FOLLOWUP_ACTION_RE.search(text):
+            return _route_decision(
+                "recommend", 0.9, ["context_recommend_action"], source="context"
+            )
+        if _CONTEXT_REF_RE.search(text):
+            return _route_decision(
+                "followup", 0.88, ["context_followup"], source="context"
+            )
+    elif _CONTEXT_REF_RE.search(text):
+        # 没有上一轮卡片却出现“重排/上面的推荐”：如果是明确动作仍按推荐；
+        # 仅指代（“这些院校的学费”）才交给 LLM/澄清。
+        if _FOLLOWUP_ACTION_RE.search(text):
+            return _route_decision(
+                "recommend", 0.85, ["followup_action_no_context"], source="rule"
+            )
+        return _route_decision(
+            "clarify", 0.0, ["reference_without_context"], source="rule"
+        )
 
     recommend_hits = [keyword for keyword in RECOMMEND_HINTS if keyword in text]
     consult_hits = [keyword for keyword in CONSULT_HINTS if keyword in text]
     if recommend_hits:
-        return {
-            "need_recommend": True,
-            "confidence": 0.9,
-            "signals": ["recommend_hint"] + recommend_hits[:3],
-            "source": "rule",
-        }
+        return _route_decision(
+            "recommend", 0.9, ["recommend_hint"] + recommend_hits[:3], source="rule"
+        )
     if consult_hits:
-        return {
-            "need_recommend": False,
-            "confidence": 0.9,
-            "signals": ["consult_hint"] + consult_hits[:3],
-            "source": "rule",
-        }
+        return _route_decision(
+            "consult", 0.9, ["consult_hint"] + consult_hits[:3], source="rule"
+        )
     if category in {"政策咨询", "分数折算", "专业选择"}:
-        return {
-            "need_recommend": False,
-            "confidence": 0.8,
-            "signals": [f"consult_category:{category}"],
-            "source": "rule",
-        }
+        return _route_decision(
+            "consult", 0.8, [f"consult_category:{category}"], source="rule"
+        )
     if category in {"院校推荐", "志愿填报"}:
-        return {
-            "need_recommend": True,
-            "confidence": 0.8,
-            "signals": [f"recommend_category:{category}"],
-            "source": "rule",
-        }
-    # 低置信度：不默认出推荐卡片（原实现在这里返回 True，容易误推）
-    return {
-        "need_recommend": False,
-        "confidence": 0.35,
-        "signals": ["low_confidence_default_consult"],
-        "source": "rule",
-    }
-
-
-def rule_needs_recommendation(query: str, category: str = "") -> bool:
-    """兼容旧调用方：只取 need_recommend 布尔结果。"""
-    return bool(rule_route_decision(query, category)["need_recommend"])
+        # 仅靠意图分类不足以直接推卡片（如“艺考好难/只给分数”）；置信度低于阈值，
+        # 交给 LLM 路由分类器再确认，避免误推。
+        return _route_decision(
+            "recommend", 0.7, [f"recommend_category_tentative:{category}"], source="rule"
+        )
+    signals = ["uncertain"]
+    if previous_response_mode:
+        signals.append(f"previous_mode:{previous_response_mode}")
+    return _route_decision("clarify", 0.0, signals, source="rule")
 
 
 def _rule_consult_profile(query: str) -> Dict[str, str]:
@@ -544,6 +571,68 @@ class VolunteerNodes:
                 year = None
         return {"province": province, "category": category, "year": year}
 
+    def _classify_response_mode(
+        self,
+        query: str,
+        state: VolunteerState,
+        rule_decision: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """规则无法确定时调用小模型做结构化分类；低置信度一律落 clarify。"""
+        previous_mode = str(state.get("previous_response_mode") or "") or "无"
+        previous_has = bool(state.get("previous_has_recommendations"))
+        previous_recs = state.get("previous_recommendations") or {}
+        college_names: List[str] = []
+        if isinstance(previous_recs, dict):
+            for bucket in ("chong", "wen", "bao"):
+                for item in (previous_recs.get(bucket) or [])[:3]:
+                    name = str((item or {}).get("college") or "").strip()
+                    if name and name not in college_names:
+                        college_names.append(name)
+        prompt = (
+            f"用户输入：{query}\n"
+            f"上一轮助手模式：{previous_mode}\n"
+            f"上一轮是否有推荐卡片：{'true' if previous_has else 'false'}\n"
+            f"最近推荐院校：{('、'.join(college_names[:8]) or '（无）')}\n"
+            f"规则引擎信号：{', '.join(rule_decision.get('signals') or []) or '（无）'}\n"
+            "请按系统要求输出 JSON。"
+        )
+        payload, _raw = self._call("route", prompt, temperature=0.0)
+        payload = payload if isinstance(payload, dict) else {}
+        mode = str(payload.get("response_mode") or payload.get("mode") or "").strip()
+        try:
+            confidence = max(0.0, min(1.0, float(payload.get("confidence", 0.0))))
+        except (TypeError, ValueError):
+            confidence = 0.0
+        signals: List[str] = ["llm"]
+        if not mode:
+            signals.append("missing_mode")
+            return _route_decision("clarify", 0.0, signals, source="llm")
+        if mode not in {"recommend", "consult", "followup", "clarify"}:
+            signals.append(f"invalid_mode:{mode}")
+            return _route_decision("clarify", 0.0, signals, source="llm")
+        if payload.get("negates_recommend") and mode != "followup":
+            signals.append("llm_negates_recommend")
+            mode = "consult"
+        if mode == "followup" and not previous_has:
+            signals.append("followup_without_cards")
+            mode = "clarify"
+            confidence = min(confidence, 0.5)
+        if mode == "clarify":
+            signals.append(f"clarify_mode:{confidence:.2f}")
+        elif confidence < ROUTER_CONFIDENCE_THRESHOLD:
+            signals.append(f"low_confidence:{confidence:.2f}")
+            mode = "clarify"
+        signals.extend(
+            [
+                f"explicit_recommend={bool(payload.get('explicit_recommend'))}",
+                f"knowledge_question={bool(payload.get('knowledge_question'))}",
+                f"references_previous={bool(payload.get('references_previous'))}",
+            ]
+        )
+        if payload.get("reason"):
+            signals.append(f"reason:{str(payload.get('reason'))[:80]}")
+        return _route_decision(mode, confidence, signals, source="llm")
+
     # ================================================================== 1. 意图
     def intent(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
         """判断输入是否与艺术生志愿填报相关。"""
@@ -571,30 +660,39 @@ class VolunteerNodes:
         except (TypeError, ValueError):
             confidence = rule_confidence
 
-        route = "volunteer" if related else "chitchat"
-        route_decision = (
-            rule_route_decision(query, category)
-            if related
-            else {
-                "need_recommend": False,
-                "confidence": 0.9,
-                "signals": ["not_related"],
-                "source": "rule",
-            }
-        )
-        need_recommend = bool(route_decision["need_recommend"])
-        if related and not need_recommend and category in {"志愿填报", "院校推荐"}:
-            category = (
-                "分数折算"
-                if any(keyword in query for keyword in ("折算", "综合分", "公式", "占比", "各占"))
-                else "政策咨询"
+        if not related:
+            route = "chitchat"
+            route_decision = _route_decision(
+                "chitchat", 0.95, ["not_related"], source="rule"
             )
+        else:
+            route = "volunteer"
+            route_decision = rule_route_decision(
+                query,
+                category,
+                previous_response_mode=str(state.get("previous_response_mode") or ""),
+                previous_has_recommendations=bool(state.get("previous_has_recommendations")),
+            )
+            if float(route_decision.get("confidence", 0.0)) < ROUTER_CONFIDENCE_THRESHOLD:
+                route_decision = self._classify_response_mode(query, state, route_decision)
+        response_mode = str(route_decision["response_mode"])
+        if related and response_mode in {"consult", "clarify", "followup"} and category in {"志愿填报", "院校推荐"}:
+            if response_mode == "consult":
+                category = (
+                    "分数折算"
+                    if any(keyword in query for keyword in ("折算", "综合分", "公式", "占比", "各占"))
+                    else "政策咨询"
+                )
+            elif response_mode == "followup":
+                category = "追问"
+            else:
+                category = "待确认"
         logger.info(
-            "意图判定 route=%s category=%s need_recommend=%s router_source=%s "
+            "意图判定 route=%s category=%s response_mode=%s router_source=%s "
             "router_confidence=%s router_signals=%s reason=%s",
             route,
             category,
-            need_recommend,
+            response_mode,
             route_decision["source"],
             route_decision["confidence"],
             route_decision["signals"],
@@ -607,7 +705,7 @@ class VolunteerNodes:
                 "route": route,
                 "category": category,
                 "reason": reason,
-                "need_recommend": need_recommend,
+                "response_mode": response_mode,
                 "router_source": route_decision["source"],
                 "router_confidence": route_decision["confidence"],
                 "router_signals": route_decision["signals"],
@@ -618,9 +716,32 @@ class VolunteerNodes:
             "intent_category": category,
             "intent_reason": reason,
             "intent_confidence": max(0.0, min(1.0, confidence)),
-            "need_recommend": need_recommend,
+            "response_mode": response_mode,
+            "router_confidence": float(route_decision["confidence"]),
+            "router_source": str(route_decision["source"]),
+            "router_signals": list(route_decision["signals"]),
             "messages": [HumanMessage(content=query)] if query else [],
             "phase": "intent_done",
+        }
+
+    # ================================================================== 1.5 澄清
+    def clarify(self, state: VolunteerState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        """意图不明确时先问一句：不生成卡片、不进入检索。"""
+        self._phase(config, "clarify", "正在确认你的需求…")
+        answer = (
+            "你是想让我按你的分数推荐院校，还是想先了解政策/折算规则？"
+            "直接回复其中一种，我再继续。"
+        )
+        questions = ["请按我的分数推荐院校", "先讲政策/折算规则"]
+        return {
+            "answer": answer,
+            "answer_markdown": answer,
+            "draft": answer,
+            "messages": [AIMessage(content=answer)],
+            "follow_up_questions": questions,
+            "response_mode": "clarify",
+            "recommendations": {"chong": [], "wen": [], "bao": []},
+            "phase": "clarify_done",
         }
 
     # ================================================================== 2. 闲聊
@@ -691,7 +812,8 @@ class VolunteerNodes:
         if isinstance(request_profile, dict):
             merged.update({key: value for key, value in request_profile.items() if value not in (None, "")})
 
-        consult_mode = not bool(state.get("need_recommend", True))
+        # 咨询 / 追问模式都不需要为了推荐去补全分数画像
+        consult_mode = str(state.get("response_mode") or "consult") in {"consult", "followup"}
         if consult_mode:
             for key, value in _rule_consult_profile(query).items():
                 if not merged.get(key):
@@ -1103,6 +1225,18 @@ class VolunteerNodes:
         就用 SQL 精确分档（2026 主年，2024/2025 参考年不混算）；模型只负责润色理由。
         拿不到结构化数据时才回落到纯模型生成。
         """
+        if str(state.get("response_mode") or "") != "recommend":
+            logger.warning(
+                "recommend 收到非推荐模式（%s），跳过生成", state.get("response_mode")
+            )
+            return {
+                "recommendations": {"chong": [], "wen": [], "bao": []},
+                "recommendation_summary": "",
+                "recommendation_source": "",
+                "eligibility": {},
+                "needs_more": False,
+                "phase": "recommend_skipped",
+            }
         self._phase(config, "recommend", "正在生成志愿建议…")
         profile = state.get("profile") or {}
         pool = list(state.get("evidence_pool") or [])
@@ -1535,23 +1669,31 @@ class VolunteerNodes:
         即使两路检索都没命中证据，也会按模式作答；模型不可用时回退到确定性的
         `_compose_answer`（推荐 / 咨询各有模板）。
         """
-        need_recommend = bool(state.get("need_recommend", True))
-        self._phase(
-            config,
-            "finalize",
-            "正在综合成绩与证据，生成建议…" if need_recommend else "正在整理政策与折算口径…",
-        )
+        mode = str(state.get("response_mode") or "consult")
+        is_recommend = mode == "recommend"
+        is_followup = mode == "followup"
+        if is_recommend:
+            task = "finalize"
+            phase_message = "正在综合成绩与证据，生成建议…"
+        elif is_followup:
+            task = "finalize_followup"
+            phase_message = "正在结合上一轮推荐回答追问…"
+        else:
+            task = "finalize_consult"
+            phase_message = "正在整理政策与折算口径…"
+        self._phase(config, "finalize", phase_message)
         answer = ""
         model = None
         stream_failed = False
-        system_prompt = task_prompt("finalize" if need_recommend else "finalize_consult")
-        user_prompt = (
-            self._finalize_user_prompt(state)
-            if need_recommend
-            else self._finalize_consult_prompt(state)
-        )
+        system_prompt = task_prompt(task)
+        if is_recommend:
+            user_prompt = self._finalize_user_prompt(state)
+        elif is_followup:
+            user_prompt = self._finalize_followup_prompt(state)
+        else:
+            user_prompt = self._finalize_consult_prompt(state)
         try:
-            model = self._llm("finalize_consult" if not need_recommend else "finalize", 0.2)
+            model = self._llm(task, 0.2)
             chunks: List[str] = []
             for delta in stream_text(model, system_prompt, user_prompt):
                 if not delta:
@@ -1576,13 +1718,24 @@ class VolunteerNodes:
         answer = (answer or "").strip()
         if not answer:
             answer = self._compose_answer(state)
-        return {
+        result: Dict[str, Any] = {
             "answer": answer,
             "answer_markdown": answer,
             "draft": answer,
             "messages": [AIMessage(content=answer)],
+            "response_mode": mode,
             "phase": "finalize_done",
         }
+        if not is_recommend:
+            # 双保险：非推荐模式无论上游写了什么，最终都不允许卡片流出
+            result.update(
+                {
+                    "recommendations": {"chong": [], "wen": [], "bao": []},
+                    "recommendation_summary": "",
+                    "recommendation_source": "",
+                }
+            )
+        return result
 
     def _finalize_user_prompt(self, state: VolunteerState) -> str:
         """拼给 finalize 模型的上下文：画像 + 资格 + SQL 推荐 + 整合证据。"""
@@ -1656,6 +1809,29 @@ class VolunteerNodes:
                 "请直接回答用户问题（Markdown）。",
             ]
         )
+        return "\n\n".join(parts)
+
+    def _finalize_followup_prompt(self, state: VolunteerState) -> str:
+        """追问模式的上下文：上一轮推荐卡片 + 当前问题 + 证据。"""
+        profile = state.get("profile") or {}
+        previous = state.get("previous_recommendations") or {}
+        previous_text = (
+            self._format_recommendations_for_prompt(previous)
+            if isinstance(previous, dict)
+            else "（无）"
+        )
+        evidence_pool = state.get("evidence_pool") or []
+        fusion = str(state.get("fusion") or "")
+        gaps = state.get("gaps") or []
+        parts = [
+            f"考生问题：{state.get('query', '')}",
+            f"考生画像：{json.dumps(profile, ensure_ascii=False)}",
+            f"【上一轮推荐卡片】\n{previous_text or '（无）'}",
+            f"【RAG+Web 整合证据】\n{self._format_evidence_pool_for_prompt(evidence_pool) or '（无）'}",
+            f"证据概览：{fusion or '（无）'}",
+            f"信息缺口：{json.dumps(gaps, ensure_ascii=False)}",
+            "请直接回答用户追问（Markdown）。",
+        ]
         return "\n\n".join(parts)
 
     @staticmethod
@@ -1851,9 +2027,37 @@ class VolunteerNodes:
         )
         return "\n".join(lines).strip()
 
+    def _compose_followup_answer(self, state: VolunteerState) -> str:
+        """追问模式兜底：引用上一轮推荐院校，不重新生成卡片。"""
+        previous = state.get("previous_recommendations") or {}
+        names: List[str] = []
+        if isinstance(previous, dict):
+            for key in ("chong", "wen", "bao"):
+                for item in previous.get(key) or []:
+                    name = str((item or {}).get("college") or "").strip()
+                    if name and name not in names:
+                        names.append(name)
+        lines: List[str] = ["### 追问答复", ""]
+        if names:
+            lines.append(f"上一轮推荐包含：{'、'.join(names[:8])}。")
+        lines.append(
+            "目前没有检索到足够明确的权威信息来回答这条追问，建议直接查看对应院校的招生章程或招生计划。"
+            "如果你希望我按新的条件重新生成一版推荐，直接说“重排推荐”。"
+        )
+        lines.extend(
+            [
+                "",
+                "> 招生计划、学费与录取要求请以院校当年公布的招生章程为准。",
+            ]
+        )
+        return "\n".join(lines).strip()
+
     def _compose_answer(self, state: VolunteerState) -> str:
-        """拼给考生看的简短 Markdown：推荐模式=成绩分析+志愿建议；咨询模式=纯解答。"""
-        if not bool(state.get("need_recommend", True)):
+        """拼给考生看的简短 Markdown：推荐 / 咨询 / 追问各有模板。"""
+        mode = str(state.get("response_mode") or "consult")
+        if mode == "followup":
+            return self._compose_followup_answer(state)
+        if mode != "recommend":
             return self._compose_consult_answer(state)
         profile = state.get("profile") or {}
         recommendations = state.get("recommendations") or {}
@@ -1943,5 +2147,4 @@ __all__ = [
     "extract_json",
     "rule_intent",
     "rule_route_decision",
-    "rule_needs_recommendation",
 ]

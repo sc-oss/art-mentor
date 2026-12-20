@@ -260,6 +260,7 @@ export type PhaseNode =
   | 'finalize'
   | 'reflect'
   | 'chitchat'
+  | 'clarify'
 
 export interface StatusEvent {
   type: 'status'
@@ -271,9 +272,9 @@ export interface RouteEvent {
   route: 'volunteer' | 'chitchat'
   reason: string
   category?: string
-  /** 本次是否需要生成院校推荐；政策/折算咨询为 false */
-  need_recommend?: boolean
-  /** 路由来源：rule / llm / context（P0 仅 rule） */
+  /** recommend | consult | followup | clarify | chitchat */
+  response_mode?: string
+  /** 路由来源：rule / llm / context */
   router_source?: string
   router_confidence?: number
   router_signals?: string[]
@@ -333,6 +334,8 @@ export interface FinalEvent {
   type: 'final'
   answer: string
   route: 'volunteer' | 'chitchat' | string
+  response_mode?: 'recommend' | 'consult' | 'followup' | 'clarify' | 'chitchat' | string
+  follow_up_questions?: string[]
   thread_id: string
   user_id: string
   profile: StudentProfile
@@ -423,6 +426,7 @@ export const PHASE_LABELS: Record<string, string> = {
   finalize: '撰写建议',
   reflect: '补充检索',
   chitchat: '自由对话',
+  clarify: '需求确认',
 }
 
 /** 客户端兜底选项（后端 /meta/options 不可用时使用） */

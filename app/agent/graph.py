@@ -14,7 +14,8 @@
 
 说明：
   * `plan` 并行扇出到 `web_search` 与 `local_rag`（同一 superstep），两者在 `fuse` 汇聚；
-  * `fuse` 之后：求推荐（need_recommend=true）走 `recommend`，政策/折算/规则咨询直接进 `finalize`；
+  * `intent` 之后：`response_mode=clarify` 直接进 `clarify` 追问；`chitchat` 进自由对话；其余进主链路；
+  * `fuse` 之后：仅 `response_mode=recommend` 走 `recommend`；consult/followup 直接进 `finalize`；
   * `recommend` 之后若仍有信息缺口且未达 `max_iterations`，走 `reflect` 补搜一轮（默认关闭）；
   * 循环由 `reflect` 的 iteration+1 与 `route_after_recommend` 共同收敛。
 """
@@ -87,13 +88,15 @@ def _timed_node(
 
 
 def route_after_intent(state: VolunteerState) -> str:
-    """意图分流：不相关走闲聊，相关走志愿填报主链路。"""
+    """意图分流：clarify 先追问；不相关走闲聊，其余走志愿填报主链路。"""
+    if str(state.get("response_mode") or "") == "clarify":
+        return "clarify"
     return "chitchat" if str(state.get("route") or "") == "chitchat" else "volunteer"
 
 
 def route_after_fuse(state: VolunteerState) -> str:
-    """证据融合后：求推荐走 recommend；政策/折算/规则咨询直接进 finalize。"""
-    return "recommend" if bool(state.get("need_recommend", True)) else "finalize"
+    """证据融合后：仅 recommend 模式走 recommend；其余直接进 finalize。"""
+    return "recommend" if str(state.get("response_mode") or "") == "recommend" else "finalize"
 
 
 def route_after_recommend(state: VolunteerState) -> str:
@@ -112,6 +115,7 @@ def build_graph(nodes: VolunteerNodes, checkpointer: Optional[Any] = None) -> An
     workflow = StateGraph(VolunteerState)
 
     workflow.add_node("intent", _timed_node(nodes, "intent", nodes.intent))
+    workflow.add_node("clarify", _timed_node(nodes, "clarify", nodes.clarify))
     workflow.add_node("chitchat", _timed_node(nodes, "chitchat", nodes.chitchat))
     workflow.add_node("profile", _timed_node(nodes, "profile", nodes.profile))
     workflow.add_node("plan", _timed_node(nodes, "plan", nodes.plan))
@@ -126,8 +130,9 @@ def build_graph(nodes: VolunteerNodes, checkpointer: Optional[Any] = None) -> An
     workflow.add_conditional_edges(
         "intent",
         route_after_intent,
-        {"chitchat": "chitchat", "volunteer": "profile"},
+        {"clarify": "clarify", "chitchat": "chitchat", "volunteer": "profile"},
     )
+    workflow.add_edge("clarify", END)
     workflow.add_edge("chitchat", END)
     workflow.add_edge("profile", "plan")
 

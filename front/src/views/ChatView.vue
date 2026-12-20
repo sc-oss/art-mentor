@@ -56,8 +56,8 @@ const phaseIndex = ref(0)
 const phaseTotal = ref(0)
 
 const followUps = ref<string[]>([])
-/** 本轮是否需要生成院校推荐（政策/折算咨询为 false） */
-const needRecommend = ref(true)
+/** 本轮答复模式：recommend / consult / followup / clarify / chitchat */
+const responseMode = ref('consult')
 
 let abortController: AbortController | null = null
 let messageSeq = 0
@@ -195,7 +195,7 @@ function buildFollowUps(source: {
   const province = source.profile?.province ?? profileDraft.value.province
   const category = source.profile?.category ?? profileDraft.value.category
   const scope = `${province ?? ''}${category ?? ''}` || '本省'
-  if (!needRecommend.value) {
+  if (responseMode.value !== 'recommend') {
     // 政策/折算咨询：不要出现「重排推荐」「这些院校学费」之类无卡片的追问
     const consultFallbacks = [
       `${scope}本科批的文化/专业控制线是多少？`,
@@ -357,7 +357,7 @@ async function send() {
 
   errorMessage.value = ''
   followUps.value = []
-  needRecommend.value = true
+  responseMode.value = 'consult'
   resetTimeline()
   composerText.value = ''
 
@@ -408,7 +408,7 @@ async function send() {
       payload,
       {
         onRoute: (event) => {
-          needRecommend.value = event.need_recommend !== false
+          responseMode.value = event.response_mode || 'consult'
         },
         onStatus: (event) => {
           phaseMessage.value = event.message || phaseMessage.value
@@ -449,6 +449,9 @@ async function send() {
           finalSources = mergeSources(finalSources, event.sources)
           if (event.recommendations) finalRecommendations = event.recommendations
           applyServerProfile(event.profile)
+          if (event.response_mode === 'clarify' && event.follow_up_questions?.length) {
+            followUps.value = event.follow_up_questions.slice(0, 3)
+          }
           updateAssistant({
             content: finalAnswer || '已完成，但后端未返回正文。',
             sources: [...finalSources],

@@ -114,6 +114,38 @@ class AgentRuntime:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("构建记忆上下文失败：%s", exc)
 
+        # 上一轮路由上下文：供 intent 判断 followup / 继承推荐卡片
+        previous_response_mode = ""
+        previous_has_recommendations = False
+        previous_recommendations: Dict[str, Any] = {}
+        if runtime_config.enable_memory and self.memory is not None:
+            try:
+                previous = self.history(
+                    thread_id=runtime_config.thread_id,
+                    user_id=runtime_config.user_id,
+                    tenant_id=runtime_config.tenant_id,
+                    limit=12,
+                )
+                for message in reversed(previous.get("messages") or []):
+                    if message.get("role") != "assistant":
+                        continue
+                    if not previous_response_mode:
+                        previous_response_mode = str(message.get("response_mode") or "")
+                    recs = message.get("recommendations") or {}
+                    if (
+                        not previous_has_recommendations
+                        and isinstance(recs, dict)
+                        and any(isinstance(items, list) and items for items in recs.values())
+                    ):
+                        previous_has_recommendations = True
+                        previous_recommendations = recs
+                    if previous_response_mode and previous_has_recommendations:
+                        break
+                if not previous_response_mode and previous_has_recommendations:
+                    previous_response_mode = "recommend"
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("读取上一轮路由上下文失败：%s", exc)
+
         state = create_initial_state(
             query,
             user_id=runtime_config.user_id,
@@ -122,6 +154,9 @@ class AgentRuntime:
             max_iterations=runtime_config.max_iterations,
             memory_context=memory_context,
             request_profile=profile or {},
+            previous_response_mode=previous_response_mode,
+            previous_has_recommendations=previous_has_recommendations,
+            previous_recommendations=previous_recommendations,
         )
         run_config: Dict[str, Any] = {
             "configurable": {"thread_id": runtime_config.thread_id, "emit": emit},
@@ -252,6 +287,7 @@ class AgentRuntime:
             "thread_id": thread_id,
             "user_id": user_id,
             "route": str(state.get("route") or ""),
+            "response_mode": str(state.get("response_mode") or ""),
             "intent_category": str(state.get("intent_category") or ""),
             "intent_reason": str(state.get("intent_reason") or ""),
             "answer": str(state.get("answer") or state.get("answer_markdown") or ""),
@@ -283,13 +319,16 @@ class AgentRuntime:
             )
             # 推荐卡片等附加数据：正文里不再列出院校，历史回放需要它们才能重新渲染卡片
             recommendations = result.get("recommendations") or {}
-            if any(recommendations.values()):
+            response_mode = str(result.get("response_mode") or "")
+            # 每轮都保存路由模式（含无卡片的 consult/followup/clarify），用于下一轮上下文继承
+            if any(recommendations.values()) or response_mode:
                 self.memory.save_message_artifact(
                     content=str(result.get("answer") or ""),
                     payload={
                         "recommendations": recommendations,
                         "summary": str(result.get("recommendation_summary") or ""),
                         "route": str(result.get("route") or ""),
+                        "response_mode": response_mode,
                     },
                     user_id=user_id,
                     thread_id=thread_id,
@@ -340,6 +379,8 @@ class AgentRuntime:
                     artifact = artifacts.get(digest)
                     if not isinstance(artifact, dict):
                         continue
+                    if artifact.get("response_mode"):
+                        message["response_mode"] = str(artifact.get("response_mode") or "")
                     recs = artifact.get("recommendations") or {}
                     if isinstance(recs, dict) and any(
                         isinstance(items, list) and items for items in recs.values()

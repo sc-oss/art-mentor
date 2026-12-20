@@ -32,6 +32,7 @@ FINAL_FIELDS = (
     "thread_id",
     "user_id",
     "route",
+    "response_mode",
     "intent_category",
     "intent_reason",
     "answer",

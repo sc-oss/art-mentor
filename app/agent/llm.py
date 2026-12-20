@@ -150,6 +150,13 @@ _MOCK_CONSULT_ANSWER = """### 综合分折算
 > 折算口径以生源省当年艺术类招生工作实施办法与官方公布为准。
 """
 
+_MOCK_FOLLOWUP_ANSWER = """### 追问答复
+
+上一轮推荐卡片的院校专业组可以作为参考。关于你问的学费、公办民办或具体录取机会等信息，目前没有检索到足够权威的数据，建议查看各校当年招生章程与招生计划；不要仅凭往年信息判断。
+
+> 学费、招生计划与录取要求以院校当年公布的招生章程为准。
+"""
+
 
 _MOCK_FINAL_ANSWER = """### 成绩分析
 
@@ -181,6 +188,49 @@ class MockChatModel:
                 return found.group(1)
         return ""
 
+    @staticmethod
+    def _mock_route(prompt: str) -> str:
+        query = ""
+        has_prev = False
+        for line in prompt.splitlines():
+            if line.startswith("用户输入："):
+                query = line.split("：", 1)[1]
+            elif line.startswith("上一轮是否有推荐卡片："):
+                has_prev = line.strip().endswith("true")
+        neg = any(
+            keyword in query
+            for keyword in ("不要推荐", "不用推荐", "只想知道", "只想了解", "只要规则", "别给", "只讲")
+        )
+        if neg:
+            mode, confidence = "consult", 0.95
+        elif any(keyword in query for keyword in ("重排", "再推荐", "换一版", "补充几所", "加几所")):
+            mode, confidence = "recommend", 0.9
+        elif has_prev and any(
+            keyword in query for keyword in ("这些院校", "这些学校", "上面", "其中", "学费", "公办", "民办")
+        ):
+            mode, confidence = "followup", 0.85
+        elif any(keyword in query for keyword in ("推荐", "冲稳保", "哪些学校", "能上哪", "志愿方案")):
+            mode, confidence = "recommend", 0.9
+        elif any(
+            keyword in query
+            for keyword in ("怎么折算", "怎么算", "各占多少", "是什么", "条件", "规则", "政策", "区别", "就业")
+        ):
+            mode, confidence = "consult", 0.9
+        else:
+            mode, confidence = "clarify", 0.3
+        return json.dumps(
+            {
+                "response_mode": mode,
+                "confidence": confidence,
+                "reason": "离线 Mock 路由",
+                "explicit_recommend": mode == "recommend",
+                "knowledge_question": mode == "consult",
+                "negates_recommend": neg,
+                "references_previous": has_prev,
+            },
+            ensure_ascii=False,
+        )
+
     def _render(self, messages: Sequence[BaseMessage]) -> str:
         task = self._task_of(messages)
         if task == "chitchat":
@@ -189,6 +239,14 @@ class MockChatModel:
             return _MOCK_FINAL_ANSWER
         if task == "finalize_consult":
             return _MOCK_CONSULT_ANSWER
+        if task == "finalize_followup":
+            return _MOCK_FOLLOWUP_ANSWER
+        if task == "route":
+            prompt = "\n".join(
+                message.content if isinstance(message.content, str) else str(message.content)
+                for message in messages
+            )
+            return self._mock_route(prompt)
         if task == "intent":
             # 让 Mock 尊重规则引擎的初判，否则「你好呀」这类输入会被误判为志愿填报
             prompt = "\n".join(
@@ -232,7 +290,7 @@ class MockChatModel:
 # 真实模型
 # --------------------------------------------------------------------------- #
 #: 辅助任务 → 默认走 fast_model（qwen-flash 等小模型）；质量敏感任务仍用主模型
-FAST_TASKS = frozenset({"intent", "profile", "plan", "evidence", "reflect"})
+FAST_TASKS = frozenset({"intent", "route", "profile", "plan", "evidence", "reflect"})
 
 
 def model_for_task(config: AppConfig, task: str) -> str:

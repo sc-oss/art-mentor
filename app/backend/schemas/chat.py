@@ -84,6 +84,7 @@ class ChatResponse(BaseModel):
     thread_id: str = ""
     user_id: str = ""
     route: str = ""
+    response_mode: str = ""
     intent_category: str = ""
     answer: str = ""
     profile: Dict[str, Any] = Field(default_factory=dict)
@@ -106,6 +107,8 @@ class HistoryMessage(BaseModel):
     #: 助手消息的推荐卡片（回放用；旧版本历史消息没有该字段）
     recommendations: Dict[str, Any] = Field(default_factory=dict)
     summary: str = ""
+    #: 该轮的路由模式（recommend / consult / followup / clarify / chitchat）
+    response_mode: str = ""
 
 
 class HistoryResponse(BaseModel):

@@ -40,8 +40,16 @@ class VolunteerState(TypedDict, total=False):
     intent_category: str
     intent_reason: str
     intent_confidence: float
-    #: 是否需要生成冲/稳/保院校推荐；政策、折算、规则咨询为 False
-    need_recommend: bool
+    #: 路由结论：recommend | consult | followup | clarify | chitchat
+    response_mode: str
+    router_confidence: float
+    router_source: str
+    router_signals: List[str]
+
+    # ---- 上一轮上下文（用于代词/追问继承） ----
+    previous_response_mode: str
+    previous_has_recommendations: bool
+    previous_recommendations: Dict[str, Any]
 
     # ---- 考生画像 ----
     profile: Dict[str, Any]
@@ -106,6 +114,9 @@ def create_initial_state(
     max_iterations: int,
     memory_context: str = "",
     request_profile: Optional[Dict[str, Any]] = None,
+    previous_response_mode: str = "",
+    previous_has_recommendations: bool = False,
+    previous_recommendations: Optional[Dict[str, Any]] = None,
 ) -> VolunteerState:
     """构造一张新图的完整初始状态（所有键都显式给默认值，便于调试与序列化）。"""
     return {
@@ -120,7 +131,13 @@ def create_initial_state(
         "intent_category": "",
         "intent_reason": "",
         "intent_confidence": 0.0,
-        "need_recommend": True,
+        "response_mode": "consult",
+        "router_confidence": 0.0,
+        "router_source": "",
+        "router_signals": [],
+        "previous_response_mode": previous_response_mode,
+        "previous_has_recommendations": previous_has_recommendations,
+        "previous_recommendations": dict(previous_recommendations or {}),
         "profile": {},
         "profile_missing": [],
         "follow_up_questions": [],
