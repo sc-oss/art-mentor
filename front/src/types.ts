@@ -273,6 +273,10 @@ export interface RouteEvent {
   category?: string
   /** 本次是否需要生成院校推荐；政策/折算咨询为 false */
   need_recommend?: boolean
+  /** 路由来源：rule / llm / context（P0 仅 rule） */
+  router_source?: string
+  router_confidence?: number
+  router_signals?: string[]
 }
 
 export interface PhaseEvent {

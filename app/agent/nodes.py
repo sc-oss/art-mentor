@@ -104,10 +104,12 @@ def rule_intent(query: str) -> tuple[bool, str, float]:
 # 规则兜底：区分「求推荐」与「政策/规则咨询」
 # --------------------------------------------------------------------------- #
 RECOMMEND_HINTS = (
-    "推荐", "帮我选", "选校", "择校", "哪些学校", "哪些院校", "什么学校", "什么院校",
-    "哪些大学", "什么大学", "哪个学校", "哪个院校", "冲稳保", "排一下", "排一版",
-    "志愿方案", "志愿表", "报志愿", "填报志愿", "怎么填志愿", "报考哪些学校",
-    "报哪些学校", "录取概率", "保底", "帮我排", "能上哪", "能报哪", "适合报",
+    "推荐", "帮我选", "帮我挑", "帮我筛", "选校", "择校", "选几所", "挑几所", "筛几所",
+    "哪些学校", "哪些院校", "什么学校", "什么院校", "哪些大学", "什么大学",
+    "哪个学校", "哪个院校", "冲稳保", "排一下", "排一版", "重排", "重新排",
+    "再排", "换一版", "换一批", "补充几所", "加几所", "志愿方案", "志愿表",
+    "报志愿", "填报志愿", "怎么填志愿", "报考哪些学校", "报哪些学校", "帮我排",
+    "能上哪", "能报哪", "能上什么", "能报什么", "可以上什么", "可以报什么",
     "适合我的学校", "选大学",
 )
 CONSULT_HINTS = (
@@ -117,7 +119,25 @@ CONSULT_HINTS = (
     "什么条件", "有哪些要求", "有什么要求", "怎么填", "如何填", "有哪些批次",
     "平行志愿", "征集志愿", "投档规则", "录取规则", "多少分能上", "分数线是多少",
     "录取分数线", "政策", "规则", "区别", "哪个好", "哪个更好", "怎么选专业",
-    "选哪个专业", "好就业", "就业前景", "就业方向", "学什么",
+    "选哪个专业", "好就业", "就业前景", "就业方向", "学什么", "怎么选",
+    "录取概率", "能不能上", "能上本科", "能报本科", "能上吗", "能报吗",
+    "有机会", "有希望", "录取机会", "能不能被录取", "能被录取", "稳不稳",
+    "机会大吗", "需要多少分", "多少分", "考什么", "这些院校", "这些学校",
+    "这些大学", "这些专业组", "刚才推荐", "上面推荐",
+)
+#: 明确否定推荐 / 只问规则的说法（优先于“推荐”等肯定词）
+_NEGATE_RECOMMEND_RE = re.compile(
+    r"(?:不要|不用|不需要|无需|用不着|不想|不想要|不再|别)"
+    r"[^。！？；\n]{0,12}(?:推荐|冲稳保|志愿方案|志愿表|院校推荐|学校推荐|卡片|排|院校|学校)"
+)
+_ONLY_CONSULT_RE = re.compile(
+    r"(?:只|仅)(?:想|需要|要|关心)?(?:知道|了解|问|看|讲|聊)"
+    r"[^。！？；\n]{0,20}(?:规则|政策|折算|条件|要求|是什么|怎么|多少|区别|流程)"
+)
+#: 转折后仍有明确的推荐动作，如“不要推荐保底，只推荐冲”
+_CONTRAST_RECOMMEND_RE = re.compile(
+    r"(?:但|但是|不过|只|仅|还是|仍然|依然)[^。！？；\n]{0,6}"
+    r"(?:推荐|要|想要|只要)[^。！？；\n]{0,10}(?:冲|稳|保|院校|学校|专业组)"
 )
 _CATEGORY_ALIASES = (
     ("美术与设计类", ("美术与设计类", "美术类", "美术")),
@@ -130,18 +150,85 @@ _CATEGORY_ALIASES = (
 _SCORE_HINT_RE = re.compile(r"(?<!\d)\d{2,3}(?!\d)")
 
 
-def rule_needs_recommendation(query: str, category: str = "") -> bool:
-    """判断是否需要生成院校推荐；政策/折算/规则类问题返回 False。"""
-    text = query or ""
-    if any(keyword in text for keyword in RECOMMEND_HINTS):
-        return True
-    if any(keyword in text for keyword in CONSULT_HINTS):
-        return False
+def rule_route_decision(query: str, category: str = "") -> Dict[str, Any]:
+    """规则路由决策（P0）。
+
+    返回 `need_recommend` / `confidence` / `signals` / `source`。判断顺序：
+    1. 转折后仍有明确推荐动作（如“不要推荐保底，只推荐冲”）→ 推荐；
+    2. 明确否定推荐 / 只问规则 → 咨询（不推荐）；
+    3. 明确推荐词 → 推荐；
+    4. 明确咨询词 → 咨询；
+    5. 意图分类 → 咨询类/推荐类；
+    6. 无法判断 → 保守不推荐（低置信度），避免误出卡片。
+
+    注意：默认不推荐是为了防误推；后续可把低置信度接到 `clarify` 追问。
+    """
+    text = (query or "").strip()
+    if not text:
+        return {
+            "need_recommend": False,
+            "confidence": 0.2,
+            "signals": ["empty_query"],
+            "source": "rule",
+        }
+
+    if _CONTRAST_RECOMMEND_RE.search(text):
+        return {
+            "need_recommend": True,
+            "confidence": 0.9,
+            "signals": ["contrast_recommend"],
+            "source": "rule",
+        }
+    if _NEGATE_RECOMMEND_RE.search(text) or _ONLY_CONSULT_RE.search(text):
+        return {
+            "need_recommend": False,
+            "confidence": 0.95,
+            "signals": ["negate_or_only_consult"],
+            "source": "rule",
+        }
+
+    recommend_hits = [keyword for keyword in RECOMMEND_HINTS if keyword in text]
+    consult_hits = [keyword for keyword in CONSULT_HINTS if keyword in text]
+    if recommend_hits:
+        return {
+            "need_recommend": True,
+            "confidence": 0.9,
+            "signals": ["recommend_hint"] + recommend_hits[:3],
+            "source": "rule",
+        }
+    if consult_hits:
+        return {
+            "need_recommend": False,
+            "confidence": 0.9,
+            "signals": ["consult_hint"] + consult_hits[:3],
+            "source": "rule",
+        }
     if category in {"政策咨询", "分数折算", "专业选择"}:
-        return False
+        return {
+            "need_recommend": False,
+            "confidence": 0.8,
+            "signals": [f"consult_category:{category}"],
+            "source": "rule",
+        }
     if category in {"院校推荐", "志愿填报"}:
-        return True
-    return True
+        return {
+            "need_recommend": True,
+            "confidence": 0.8,
+            "signals": [f"recommend_category:{category}"],
+            "source": "rule",
+        }
+    # 低置信度：不默认出推荐卡片（原实现在这里返回 True，容易误推）
+    return {
+        "need_recommend": False,
+        "confidence": 0.35,
+        "signals": ["low_confidence_default_consult"],
+        "source": "rule",
+    }
+
+
+def rule_needs_recommendation(query: str, category: str = "") -> bool:
+    """兼容旧调用方：只取 need_recommend 布尔结果。"""
+    return bool(rule_route_decision(query, category)["need_recommend"])
 
 
 def _rule_consult_profile(query: str) -> Dict[str, str]:
@@ -485,7 +572,17 @@ class VolunteerNodes:
             confidence = rule_confidence
 
         route = "volunteer" if related else "chitchat"
-        need_recommend = bool(related and rule_needs_recommendation(query, category))
+        route_decision = (
+            rule_route_decision(query, category)
+            if related
+            else {
+                "need_recommend": False,
+                "confidence": 0.9,
+                "signals": ["not_related"],
+                "source": "rule",
+            }
+        )
+        need_recommend = bool(route_decision["need_recommend"])
         if related and not need_recommend and category in {"志愿填报", "院校推荐"}:
             category = (
                 "分数折算"
@@ -493,8 +590,15 @@ class VolunteerNodes:
                 else "政策咨询"
             )
         logger.info(
-            "意图判定 route=%s category=%s need_recommend=%s reason=%s",
-            route, category, need_recommend, reason,
+            "意图判定 route=%s category=%s need_recommend=%s router_source=%s "
+            "router_confidence=%s router_signals=%s reason=%s",
+            route,
+            category,
+            need_recommend,
+            route_decision["source"],
+            route_decision["confidence"],
+            route_decision["signals"],
+            reason,
         )
         self._emit(
             config,
@@ -504,6 +608,9 @@ class VolunteerNodes:
                 "category": category,
                 "reason": reason,
                 "need_recommend": need_recommend,
+                "router_source": route_decision["source"],
+                "router_confidence": route_decision["confidence"],
+                "router_signals": route_decision["signals"],
             },
         )
         return {
@@ -1829,4 +1936,12 @@ class VolunteerNodes:
         )
         return "\n".join(lines).strip()
 
-__all__ = ["VolunteerNodes", "NODE_LABELS", "NODE_ORDER", "extract_json", "rule_intent"]
+__all__ = [
+    "VolunteerNodes",
+    "NODE_LABELS",
+    "NODE_ORDER",
+    "extract_json",
+    "rule_intent",
+    "rule_route_decision",
+    "rule_needs_recommendation",
+]

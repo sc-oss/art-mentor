@@ -96,6 +96,7 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 不生成「参考资料」，也不展示「链路 / 命中数」**；详细院校在下方「志愿建议 · 共 N 条」的冲/稳/保三档中展示。
 `source_index` 与 `sources` 仍保留在后端状态/接口中，便于调试，但前端消息气泡不再展示。
 **咨询类问题分流（2026-12 调整）**：`intent` 在判定相关后额外产出 `need_recommend`。政策、综合分折算、规则、院校/专业条件、专业选择类问题为 `false`，`fuse` 后直接进入 `finalize`（不执行 `recommend`，推荐列表为空，前端不显示卡片）；"推荐/帮我选/冲稳保/志愿方案/哪些学校"等仍走推荐。咨询模式的 finalize 使用 `FINALIZE_CONSULT_SYSTEM`；涉及综合分折算时会把 `scoring.py` 中已核实的官方口径（如湖南美术与设计类：文化×30% + 专业×70%）放进 prompt，避免模型编造。
+规则层（P0）：否定推荐 / 只问规则优先于“推荐”等肯定词；转折后的明确推荐仍走推荐（如“不要推荐保底，只推荐冲”）；明确推荐词与咨询词并存时按推荐处理（如“综合分怎么算？顺便推荐学校”）；无明确信号时保守不推荐。回归用例见 [scripts/eval_router.py](../scripts/eval_router.py)（`30/30`）。LLM 分类器、上下文继承与 `clarify` 追问属于后续 P1。
 `finalize` 会把「SQL 结构化推荐」与「RAG+Web 整合后的证据池」一起交给模型生成答复；即便两路检索都没有证据，仍基于 SQL 与画像作答；证据只用于修正事实与风险判断，不产生引用标记。
 
 **稳健性 / 可观测（2026-12 调整）**：应用启动时在后台线程预热 Agent 运行时（`ensure_ready` + embedding 探测），不阻塞启动，同时消除首个请求的初始化等待；补搜默认关闭（`ENABLE_REFLECT=false`）。每个图节点执行完成后通过 SSE 发出 `{"type":"timing","node":...,"elapsed_ms":...}`，并写结构化日志 `node_timing {...}`（含 `thread_id`、`iteration`；失败含 `error`；节点 ≥5s / 请求 ≥15s 标 `slow=true`）；请求结束另有 `node=total` 的端到端耗时。`finalize` 改为流式：逐段 SSE 发出 `{"type":"answer_delta","delta":"..."}`，结束时 `final` 事件仍带完整答案（前端收到 delta 后实时渲染，收到 final 后以完整答案覆盖）。
