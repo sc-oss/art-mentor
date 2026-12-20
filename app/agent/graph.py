@@ -20,15 +20,69 @@
 
 from __future__ import annotations
 
+import json
 import logging
-from typing import Any, Optional
+import time
+from typing import Any, Callable, Dict, Optional
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
 from .nodes import VolunteerNodes
 from .state import VolunteerState
 
 logger = logging.getLogger("art_mentor.graph")
+
+
+def _log_node_timing(state: VolunteerState, payload: Dict[str, Any]) -> None:
+    """结构化耗时日志：node_timing {...}；失败时包含 error。"""
+    record = {
+        **payload,
+        "thread_id": str(state.get("thread_id") or ""),
+        "iteration": int(state.get("iteration") or 0),
+        "slow": int(payload.get("elapsed_ms") or 0) >= 5000,
+    }
+    line = "node_timing %s" % json.dumps(record, ensure_ascii=False)
+    if payload.get("ok", True):
+        logger.info(line)
+    else:
+        logger.error(line)
+
+
+def _timed_node(
+    nodes: VolunteerNodes, name: str, fn: Callable[..., Any]
+) -> Callable[..., Any]:
+    """包装节点：测量 elapsed_ms，发出 timing SSE 事件并写结构化日志。"""
+
+    def wrapped(state: VolunteerState, config: Optional[RunnableConfig] = None) -> Any:
+        started = time.perf_counter()
+        try:
+            result = fn(state, config)
+        except Exception as exc:  # noqa: BLE001 - 记录后继续抛出
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            payload: Dict[str, Any] = {
+                "type": "timing",
+                "node": name,
+                "elapsed_ms": elapsed_ms,
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}"[:300],
+            }
+            nodes._emit(config, payload)  # noqa: SLF001
+            _log_node_timing(state, payload)
+            raise
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        payload = {
+            "type": "timing",
+            "node": name,
+            "elapsed_ms": elapsed_ms,
+            "ok": True,
+        }
+        nodes._emit(config, payload)  # noqa: SLF001
+        _log_node_timing(state, payload)
+        return result
+
+    wrapped.__name__ = f"timed_{name}"
+    return wrapped
 
 
 def route_after_intent(state: VolunteerState) -> str:
@@ -51,16 +105,16 @@ def build_graph(nodes: VolunteerNodes, checkpointer: Optional[Any] = None) -> An
     """用给定的节点集构建并编译图。"""
     workflow = StateGraph(VolunteerState)
 
-    workflow.add_node("intent", nodes.intent)
-    workflow.add_node("chitchat", nodes.chitchat)
-    workflow.add_node("profile", nodes.profile)
-    workflow.add_node("plan", nodes.plan)
-    workflow.add_node("web_search", nodes.web_search)
-    workflow.add_node("local_rag", nodes.local_rag)
-    workflow.add_node("fuse", nodes.fuse)
-    workflow.add_node("recommend", nodes.recommend)
-    workflow.add_node("reflect", nodes.reflect)
-    workflow.add_node("finalize", nodes.finalize)
+    workflow.add_node("intent", _timed_node(nodes, "intent", nodes.intent))
+    workflow.add_node("chitchat", _timed_node(nodes, "chitchat", nodes.chitchat))
+    workflow.add_node("profile", _timed_node(nodes, "profile", nodes.profile))
+    workflow.add_node("plan", _timed_node(nodes, "plan", nodes.plan))
+    workflow.add_node("web_search", _timed_node(nodes, "web_search", nodes.web_search))
+    workflow.add_node("local_rag", _timed_node(nodes, "local_rag", nodes.local_rag))
+    workflow.add_node("fuse", _timed_node(nodes, "fuse", nodes.fuse))
+    workflow.add_node("recommend", _timed_node(nodes, "recommend", nodes.recommend))
+    workflow.add_node("reflect", _timed_node(nodes, "reflect", nodes.reflect))
+    workflow.add_node("finalize", _timed_node(nodes, "finalize", nodes.finalize))
 
     workflow.add_edge(START, "intent")
     workflow.add_conditional_edges(

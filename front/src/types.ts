@@ -242,6 +242,8 @@ export type StreamEventType =
   | 'profile'
   | 'sources'
   | 'recommendation'
+  | 'answer_delta'
+  | 'timing'
   | 'final'
   | 'error'
   | 'done'
@@ -296,6 +298,23 @@ export interface RecommendationEvent {
   summary: string
 }
 
+/** finalize 流式正文增量 */
+export interface AnswerDeltaEvent {
+  type: 'answer_delta'
+  delta: string
+}
+
+/** 节点耗时/失败（SSE timing 事件） */
+export interface TimingEvent {
+  type: 'timing'
+  node: string
+  elapsed_ms: number
+  ok: boolean
+  thread_id?: string
+  route?: string
+  error?: string
+}
+
 export interface ChatStats {
   web_hits?: number
   local_hits?: number
@@ -331,6 +350,8 @@ export type StreamEvent =
   | ProfileEvent
   | SourcesEvent
   | RecommendationEvent
+  | AnswerDeltaEvent
+  | TimingEvent
   | FinalEvent
   | ErrorEvent
   | DoneEvent

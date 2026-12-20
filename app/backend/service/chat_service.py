@@ -5,7 +5,8 @@
   * 把同步的 LangGraph `stream` 通过「工作线程 + asyncio 队列」桥接成 async 事件流；
   * 客户端断开时通过 `stop_event` 协作式取消，避免线程空转与多余的模型调用。
 
-SSE 事件类型：status / route / phase / profile / sources / recommendation / final / error / done
+SSE 事件类型：status / route / phase / profile / sources / recommendation /
+answer_delta / timing / final / error / done
 """
 
 from __future__ import annotations
@@ -21,7 +22,8 @@ from ..schemas import ChatRequest
 
 logger = logging.getLogger("art_mentor.service")
 
-QUEUE_MAXSIZE = 512
+# 流式正文会产生大量小事件，队列留足余量，避免丢弃进度/推荐事件
+QUEUE_MAXSIZE = 2048
 IDLE_TIMEOUT_SECONDS = 240.0
 
 # 最终事件允许下发给前端的字段（白名单，避免把内部状态泄漏给客户端）

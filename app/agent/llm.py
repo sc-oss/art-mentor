@@ -6,8 +6,8 @@
   * mock  ：离线假模型，按提示词里的【任务:xxx】返回确定性的示例输出，
             用于没有 API Key 时跑通全链路 / 单元自测 / 前端联调
 
-对外只暴露两个东西：`build_chat_model()` 与 `invoke_text()`。
-节点只依赖 `invoke_text(llm, system_prompt, user_prompt) -> str`，便于替换与测试。
+对外暴露：`build_chat_model()`、`invoke_text()` 与 `stream_text()`。
+节点只依赖 `invoke_text(llm, system_prompt, user_prompt) -> str`（或流式的 `stream_text`），便于替换与测试。
 """
 
 from __future__ import annotations
@@ -208,6 +208,15 @@ class MockChatModel:
     async def ainvoke(self, messages: Sequence[BaseMessage], **kwargs: Any) -> AIMessage:
         return self.invoke(messages, **kwargs)
 
+    def stream(self, messages: Sequence[BaseMessage], **_kwargs: Any):
+        """模拟流式输出：把确定性文本切成若干块，便于联调 answer_delta。"""
+        text = self._render(messages)
+        if not text:
+            return
+        step = max(12, len(text) // 12)
+        for start in range(0, len(text), step):
+            yield AIMessage(content=text[start : start + step])
+
 
 # --------------------------------------------------------------------------- #
 # 真实模型
@@ -305,6 +314,35 @@ def build_chat_model(config: AppConfig, *, task: str = "default", temperature: f
     return model
 
 
+def _content_text(content: Any) -> str:
+    """把 LangChain 的 content（字符串或 content blocks）统一成纯文本。"""
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "") if isinstance(part, dict) else str(part) for part in content
+        )
+    return str(content or "")
+
+
+def stream_text(
+    model: Any,
+    system_prompt: str,
+    user_prompt: str,
+):
+    """流式调用模型，逐段 yield 纯文本；模型没有 stream 方法时退化为 invoke_text。"""
+    messages: List[BaseMessage] = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=user_prompt),
+    ]
+    stream = getattr(model, "stream", None)
+    if not callable(stream):
+        yield invoke_text(model, system_prompt, user_prompt)
+        return
+    for chunk in stream(messages):
+        text = _content_text(getattr(chunk, "content", chunk))
+        if text:
+            yield text
+
+
 def invoke_text(
     model: Any,
     system_prompt: str,
@@ -322,12 +360,8 @@ def invoke_text(
     for attempt in range(retries + 1):
         try:
             result = model.invoke(messages)
-            content = getattr(result, "content", result)
-            if isinstance(content, list):  # 部分实现返回 content blocks
-                content = "".join(
-                    part.get("text", "") if isinstance(part, dict) else str(part) for part in content
-                )
-            return str(content or "").strip()
+            content = _content_text(getattr(result, "content", result))
+            return content.strip()
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             logger.warning("模型调用失败（第 %s 次）：%s", attempt + 1, exc)
@@ -356,5 +390,6 @@ __all__ = [
     "MockChatModel",
     "build_chat_model",
     "invoke_text",
+    "stream_text",
     "task_prompt",
 ]

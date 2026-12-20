@@ -50,10 +50,10 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
       superstep 4: web_search ∥ local_rag     ← 同一 superstep，真正的并行
       superstep 5: fuse                        ← 两条入边都满足才执行，故只执行一次
       superstep 6: recommend
-      superstep 7: reflect 或 finalize（条件边）
-      （若 reflect：回到 superstep 4，但 iteration+1，直到达到 max_iterations）
-⑥ 每个节点 emit 事件 → SSE 下发
-⑦ 线程结束 → emit {"type":"final"} → emit {"type":"done"} → 主协程 break
+      superstep 7: finalize（默认直通；仅 ENABLE_REFLECT=true 时可能走 reflect）
+      （若开启 reflect：回到 superstep 4，但 iteration+1，直到达到 max_iterations）
+⑥ 每个节点 emit phase/timing 事件（timing 含 elapsed_ms）→ SSE 下发
+⑦ finalize 流式 emit answer_delta → 线程结束 → emit {"type":"final"} → emit {"type":"done"} → 主协程 break
 ⑧ finally: stop_event.set()（即使客户端已断开，也让线程尽快收尾）
 ```
 
@@ -88,14 +88,16 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | `local_rag` | search_plan | 本地知识库检索 → 结构化证据 | `local_evidence` `retrieval_stats` `local_rag_trace` | 向量不可用退关键词检索 |
 | `fuse` | 两路证据 | 去重、按可靠性/相关度排序、规则审计、建 source_index（确定性，不调 LLM） | `evidence_pool` `source_index` `audit_flags` `gaps` | 无证据时返回固定缺口提示 |
 | `recommend` | 画像（+证据） | 产出冲/稳/保三档结构化建议；意图专业优先/过滤、证据校验（每档至少 3 条）；结构化成功时直接返回，否则回落到模型 | `recommendations` `recommendation_summary` `recommendation_source` `eligibility` `needs_more` | 无证据→给"需补充信息"文案 |
-| `reflect` | gaps | 针对缺口生成补充检索计划 | `supplementary_queries` `iteration+1` | 用规则计划补位 |
-| `finalize` | 画像 + SQL 推荐 + 证据池 | 把 SQL 结构化推荐与 RAG+Web 整合证据一起交给 LLM，生成成绩分析 + 志愿建议概览 | `answer` | 模型不可用回退 `_compose_answer`；证据为空也照常作答 |
+| `reflect` | gaps | 针对缺口生成补充检索计划（默认关闭，`ENABLE_REFLECT=true` 才启用） | `supplementary_queries` `iteration+1` | 用规则计划补位 |
+| `finalize` | 画像 + SQL 推荐 + 证据池 | 流式把 SQL 推荐与 RAG+Web 证据交给 LLM，生成成绩分析 + 志愿建议概览 | `answer` | 流式失败→一次性重试→`_compose_answer`；证据为空也照常作答 |
 
 **最终答复口径**（2026-12 调整）：回答只保留「成绩分析」（综合分/折算口径、文化/统考、资格线）与
 「志愿建议」概览（冲/稳/保数量与参考投档线区间），**不包含本地知识库内容，不带 `[WEB]/[LOC]` 引用，
 不生成「参考资料」，也不展示「链路 / 命中数」**；详细院校在下方「志愿建议 · 共 N 条」的冲/稳/保三档中展示。
 `source_index` 与 `sources` 仍保留在后端状态/接口中，便于调试，但前端消息气泡不再展示。
 `finalize` 会把「SQL 结构化推荐」与「RAG+Web 整合后的证据池」一起交给模型生成答复；即便两路检索都没有证据，仍基于 SQL 与画像作答；证据只用于修正事实与风险判断，不产生引用标记。
+
+**稳健性 / 可观测（2026-12 调整）**：应用启动时在后台线程预热 Agent 运行时（`ensure_ready` + embedding 探测），不阻塞启动，同时消除首个请求的初始化等待；补搜默认关闭（`ENABLE_REFLECT=false`）。每个图节点执行完成后通过 SSE 发出 `{"type":"timing","node":...,"elapsed_ms":...}`，并写结构化日志 `node_timing {...}`（含 `thread_id`、`iteration`；失败含 `error`；节点 ≥5s / 请求 ≥15s 标 `slow=true`）；请求结束另有 `node=total` 的端到端耗时。`finalize` 改为流式：逐段 SSE 发出 `{"type":"answer_delta","delta":"..."}`，结束时 `final` 事件仍带完整答案（前端收到 delta 后实时渲染，收到 final 后以完整答案覆盖）。
 历史会话中的旧版长回答在展示时会由 `front/src/utils/legacy.ts` 自动清理：去掉「参考资料」、「下一步要补充的信息」、审计提示与「暂不推荐」等旧段落，推荐卡片仍保留。
 助手消息的推荐卡片通过 `message_artifacts` 表（按回答内容哈希关联）持久化，`runtime.history()` 回放时挂回 `recommendations` 字段，刷新页面仍能显示冲/稳/保卡片。
 `splitDisclaimer()` 会把回答末尾的「数据与合规提示」拆出，渲染在推荐卡片最下方；推荐面板按档分行（冲 → 稳 → 保），每档内卡片横向铺开并自动换行（桌面约 5 张/行，窄屏自动减列）。

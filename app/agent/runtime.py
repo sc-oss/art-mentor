@@ -13,8 +13,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 from .checkpointer import CheckpointerHandle, build_checkpointer
@@ -143,6 +145,7 @@ class AgentRuntime:
 
         `stop_event` 被置位时会在当前节点结束后停止（客户端断开时的协作式取消）。
         """
+        started_at = time.perf_counter()
         state, run_config = self._prepare(
             query=query,
             user_id=user_id,
@@ -179,6 +182,33 @@ class AgentRuntime:
         result = self._build_result(accumulated, query=query, thread_id=thread_id, user_id=user_id)
         result["cancelled"] = cancelled
         self._persist(result, tenant_id=tenant_id, user_id=user_id, thread_id=thread_id, query=query)
+        total_ms = int((time.perf_counter() - started_at) * 1000)
+        total_event = {
+            "type": "timing",
+            "node": "total",
+            "elapsed_ms": total_ms,
+            "ok": not bool(result.get("error")),
+            "thread_id": thread_id,
+            "route": result.get("route", ""),
+        }
+        if callable(emit):
+            try:
+                emit(total_event)
+            except Exception:  # noqa: BLE001
+                logger.debug("发送 total timing 事件失败", exc_info=True)
+        logger.info(
+            "request_timing %s",
+            json.dumps(
+                {
+                    **total_event,
+                    "user_id": user_id,
+                    "cancelled": cancelled,
+                    "error": result.get("error", ""),
+                    "slow": total_ms >= 15000,
+                },
+                ensure_ascii=False,
+            ),
+        )
         return result
 
     def run(

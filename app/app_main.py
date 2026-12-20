@@ -12,8 +12,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
+import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
@@ -47,7 +50,7 @@ from app.backend.router import (  # noqa: E402
     meta_router,
     profile_router,
 )
-from app.backend.service import shutdown_chat_service  # noqa: E402
+from app.backend.service import get_chat_service, shutdown_chat_service  # noqa: E402
 
 logger = logging.getLogger("art_mentor.app")
 
@@ -65,10 +68,48 @@ def configure_logging(level: str = "INFO") -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """应用生命周期：启动只做轻量准备，退出时释放外部连接。"""
+    """应用生命周期：启动只做轻量准备，后台预热运行时，退出时释放外部连接。"""
     settings = AppSettings()
     logger.info("%s v%s 启动（env=%s）", settings.app_name, settings.app_version, settings.app_env)
     logger.info("配置文件：%s", settings.config_path)
+
+    def _warm_runtime() -> None:
+        """后台预热：不阻塞服务启动，把首次请求的初始化开销提前到启动阶段。"""
+        started = time.perf_counter()
+        try:
+            service = get_chat_service()
+            runtime = service.runtime  # 触发 ensure_ready（RAG / 记忆 / checkpointer / 图）
+            embedding_ok = None
+            if runtime.rag is not None:
+                try:
+                    embedding_ok = bool(runtime.rag.health().get("embedding_ok"))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("runtime_warmup embedding probe failed: %s", exc)
+            logger.info(
+                "runtime_warmup %s",
+                json.dumps(
+                    {
+                        "ok": True,
+                        "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                        "embedding_ok": embedding_ok,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "runtime_warmup %s",
+                json.dumps(
+                    {
+                        "ok": False,
+                        "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                        "error": f"{type(exc).__name__}: {exc}",
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+
+    threading.Thread(target=_warm_runtime, daemon=True, name="runtime-warmup").start()
     try:
         yield
     finally:

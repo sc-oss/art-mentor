@@ -417,6 +417,12 @@ async function send() {
           updateAssistant({ recommendations: event.recommendations, summary: event.summary })
           void scrollToBottom()
         },
+        onAnswerDelta: (event) => {
+          if (!event.delta) return
+          finalAnswer += event.delta
+          updateAssistant({ content: finalAnswer })
+          void scrollToBottom()
+        },
         onFinal: (event) => {
           finalAnswer = event.answer || ''
           finalSources = mergeSources(finalSources, event.sources)

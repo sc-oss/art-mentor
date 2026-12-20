@@ -120,6 +120,8 @@ class AppConfig:
     user_id: str = "default_user"
     thread_id: str = "default"
     max_iterations: int = 2
+    #: 是否允许「推荐 → 补搜 → 再推荐」循环；默认关闭（绝大多数缺口补搜收益低）
+    enable_reflect: bool = False
 
     # --- 记忆 ---
     enable_memory: bool = True
@@ -240,6 +242,7 @@ class AppConfig:
             user_id=_resolve_str(data, "user_id", "USER_ID", "default_user"),
             thread_id=_resolve_str(data, "thread_id", "THREAD_ID", "default"),
             max_iterations=max(0, min(_resolve_int(data, "max_iterations", "MAX_ITERATIONS", 2), 5)),
+            enable_reflect=_resolve_bool(data, "enable_reflect", "ENABLE_REFLECT", False),
             enable_memory=_resolve_bool(data, "enable_memory", "ENABLE_MEMORY", True),
             short_term_ttl_seconds=_resolve_int(
                 data, "short_term_ttl_seconds", "SHORT_TERM_TTL_SECONDS", 604800

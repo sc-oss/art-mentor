@@ -143,6 +143,10 @@ export interface StreamHandlers {
   onSources?: (event: Extract<StreamEvent, { type: 'sources' }>) => void
   /** {"type":"recommendation","recommendations":{...},"summary":"..."} */
   onRecommendation?: (event: Extract<StreamEvent, { type: 'recommendation' }>) => void
+  /** {"type":"answer_delta","delta":"..."} */
+  onAnswerDelta?: (event: Extract<StreamEvent, { type: 'answer_delta' }>) => void
+  /** {"type":"timing","node":"...","elapsed_ms":123,"ok":true} */
+  onTiming?: (event: Extract<StreamEvent, { type: 'timing' }>) => void
   /** {"type":"final","answer":"...","recommendations":{...},"sources":[...]} */
   onFinal?: (event: Extract<StreamEvent, { type: 'final' }>) => void
   /** {"type":"error","message":"..."} */
@@ -195,6 +199,12 @@ function dispatch(event: StreamEvent, handlers: StreamHandlers): void {
       break
     case 'recommendation':
       handlers.onRecommendation?.(event)
+      break
+    case 'answer_delta':
+      handlers.onAnswerDelta?.(event)
+      break
+    case 'timing':
+      handlers.onTiming?.(event)
       break
     case 'final':
       handlers.onFinal?.(event)

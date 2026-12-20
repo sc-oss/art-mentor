@@ -24,7 +24,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 
 from .config import AppConfig
-from .llm import LLMError, build_chat_model, invoke_text, task_prompt
+from .llm import LLMError, build_chat_model, invoke_text, stream_text, task_prompt
 from .rag import RAGSystem
 from .scores import (
     CATEGORY_MAJORS,
@@ -980,7 +980,12 @@ class VolunteerNodes:
             ]
             gaps = gaps or ["缺少考生成绩与省份信息"]
 
-        needs_more = bool(gaps) and iteration < max_iterations and bool(pool)
+        needs_more = (
+            bool(self.config.enable_reflect)
+            and bool(gaps)
+            and iteration < max_iterations
+            and bool(pool)
+        )
         if follow_ups:
             self._emit(
                 config,
@@ -1321,16 +1326,33 @@ class VolunteerNodes:
         """
         self._phase(config, "finalize", "正在综合成绩与证据，生成建议…")
         answer = ""
+        model = None
+        stream_failed = False
+        system_prompt = task_prompt("finalize")
+        user_prompt = self._finalize_user_prompt(state)
         try:
             model = self._llm("finalize", 0.2)
-            answer = invoke_text(
-                model,
-                task_prompt("finalize"),
-                self._finalize_user_prompt(state),
-                retries=self.config.llm_max_retries,
-            )
+            chunks: List[str] = []
+            for delta in stream_text(model, system_prompt, user_prompt):
+                if not delta:
+                    continue
+                chunks.append(delta)
+                self._emit(config, {"type": "answer_delta", "delta": delta})
+            answer = "".join(chunks).strip()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("finalize 模型调用失败，回退到模板：%s", exc)
+            stream_failed = True
+            logger.warning("finalize 流式调用失败：%s", exc)
+        if (stream_failed or not answer) and model is not None:
+            # 流式失败或未产出文本：退回一次性调用（带重试），最后再退回模板
+            try:
+                answer = invoke_text(
+                    model,
+                    system_prompt,
+                    user_prompt,
+                    retries=self.config.llm_max_retries,
+                ).strip()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("finalize 模型调用失败，回退到模板：%s", exc)
         answer = (answer or "").strip()
         if not answer:
             answer = self._compose_answer(state)
