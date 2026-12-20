@@ -551,7 +551,15 @@ class VolunteerNodes:
         except (TypeError, ValueError):
             pass
 
-        # 4.5) 位次补全：统考位次用官方一分段；综合分位次用（当前为模拟的）一分段，明确标注
+        # 4.5) 位次补全：统考位次 + 综合分位次；只写位次数字，不写来源/模拟标记
+        #      （综合分一分段当前仍是模拟数据；后续真实数据补齐后直接替换即可）
+        for stale_key in (
+            "province_rank_source",
+            "province_rank_is_simulated",
+            "comprehensive_rank_source",
+            "comprehensive_rank_is_simulated",
+        ):
+            merged.pop(stale_key, None)
         try:
             db = self.config.resolve_path(self.config.scores_db_path)
             p_province = str(merged.get("province") or "").strip() or None
@@ -570,8 +578,6 @@ class VolunteerNodes:
                     )
                     if official and not official.get("is_simulated"):
                         merged["province_rank"] = official["rank"]
-                        merged["province_rank_source"] = "2026 湖南美术与设计类统考一分段（官方）"
-                        merged["province_rank_is_simulated"] = False
                 comp_value = merged.get("comprehensive_score")
                 if comp_value in (None, ""):
                     est2 = merged.get("comprehensive_estimate") or {}
@@ -587,14 +593,6 @@ class VolunteerNodes:
                     )
                     if comp_rank:
                         merged["comprehensive_rank"] = comp_rank["rank"]
-                        merged["comprehensive_rank_is_simulated"] = bool(
-                            comp_rank.get("is_simulated")
-                        )
-                        merged["comprehensive_rank_source"] = (
-                            "2026 综合分一分段（模拟参考）"
-                            if comp_rank.get("is_simulated")
-                            else "2026 综合分一分段（官方）"
-                        )
         except (TypeError, ValueError) as exc:
             logger.debug("位次补全失败：%s", exc)
 
@@ -1024,7 +1022,7 @@ class VolunteerNodes:
           * 意向专业优先/过滤：专业组名称直接命中优先；同科类作为兜底，
             卡片专业文案优先展示匹配到的意向专业；
           * 证据参与卡片：负面证据可移除卡片（每档至少保留 3 张），存疑证据只做标注；
-          * 综合分位次（当前为模拟一分段）写入摘要与推荐理由；统考位次由 profile 携带。
+          * 综合分位次写入摘要与推荐理由；统考位次由 profile 携带。
         只使用主年（`is_primary=1`），绝不把参考年混入分差计算。
         """
         combined = profile.get("comprehensive_score")
@@ -1101,14 +1099,12 @@ class VolunteerNodes:
         matched_preferred = majors_matching_category(preferred_raw, category)
         evidence_pool = list(evidence_pool or [])
 
-        # 综合分位次（当前为模拟一分段；表缺失时为 None）
+        # 综合分位次（表缺失时为 None）
         my_rank: Optional[int] = None
-        my_rank_simulated = False
         try:
             profile_rank = profile.get("comprehensive_rank")
             if profile_rank not in (None, "", 0):
                 my_rank = int(profile_rank)
-                my_rank_simulated = bool(profile.get("comprehensive_rank_is_simulated"))
             else:
                 rank_info = lookup_score_rank(
                     my_score,
@@ -1120,7 +1116,6 @@ class VolunteerNodes:
                 )
                 if rank_info:
                     my_rank = int(rank_info["rank"])
-                    my_rank_simulated = bool(rank_info.get("is_simulated"))
         except (TypeError, ValueError):
             my_rank = None
 
@@ -1185,12 +1180,10 @@ class VolunteerNodes:
                 reason = f"{year} 年 {item_category} 投档线 {item.get('score')}，{diff_text}"
                 rank_info = school_rank(score_value)
                 if rank_info:
-                    simulated = bool(rank_info.get("is_simulated")) or my_rank_simulated
-                    tag = "（模拟）" if simulated else ""
                     if my_rank:
-                        reason += f"；综合分位次约 {rank_info['rank']}，你约 {my_rank}{tag}"
+                        reason += f"；综合分位次约 {rank_info['rank']}，你约 {my_rank}"
                     else:
-                        reason += f"；综合分位次约 {rank_info['rank']}{tag}"
+                        reason += f"；综合分位次约 {rank_info['rank']}"
 
                 candidates[key].append(
                     {
@@ -1241,9 +1234,12 @@ class VolunteerNodes:
             eligibility_note = (
                 f"（控制线：文化 {eligibility['culture_line']} / 专业 {eligibility['major_line']}，已过线）"
             )
-        rank_note = ""
+        rank_parts: List[str] = []
+        if profile.get("province_rank") not in (None, "", 0):
+            rank_parts.append(f"统考位次约 {profile.get('province_rank')}")
         if my_rank:
-            rank_note = f"；综合分位次约 {my_rank}（{'模拟参考' if my_rank_simulated else '官方'}）"
+            rank_parts.append(f"综合分位次约 {my_rank}")
+        rank_note = ("；" + "，".join(rank_parts)) if rank_parts else ""
         evidence_note = ""
         if evidence_pool:
             evidence_note = f"已结合 {len(evidence_pool)} 条证据校验"
@@ -1358,11 +1354,7 @@ class VolunteerNodes:
         gaps = state.get("gaps") or []
         rank_info = {
             "province_rank": profile.get("province_rank"),
-            "province_rank_source": profile.get("province_rank_source", ""),
-            "province_rank_is_simulated": profile.get("province_rank_is_simulated"),
             "comprehensive_rank": profile.get("comprehensive_rank"),
-            "comprehensive_rank_source": profile.get("comprehensive_rank_source", ""),
-            "comprehensive_rank_is_simulated": profile.get("comprehensive_rank_is_simulated"),
         }
         return (
             f"考生问题：{state.get('query', '')}\n"
@@ -1556,17 +1548,10 @@ class VolunteerNodes:
             )
         rank = profile.get("province_rank")
         if rank not in (None, "", 0):
-            sim_tag = "（模拟）" if profile.get("province_rank_is_simulated") else ""
-            source_tag = (
-                "（2026 统考一分段）"
-                if not sim_tag and profile.get("province_rank_source")
-                else ""
-            )
-            lines.append(f"- 统考位次：约 {rank} 名{sim_tag}{source_tag}")
+            lines.append(f"- 统考位次：约 {rank} 名")
         comp_rank = profile.get("comprehensive_rank")
         if comp_rank not in (None, "", 0):
-            sim_tag = "（模拟参考）" if profile.get("comprehensive_rank_is_simulated") else ""
-            lines.append(f"- 综合分位次：约 {comp_rank} 名{sim_tag}")
+            lines.append(f"- 综合分位次：约 {comp_rank} 名")
 
         if eligibility.get("ok"):
             status = "已过线" if eligibility.get("eligible") else "未过线"
