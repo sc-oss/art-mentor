@@ -101,7 +101,9 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 3. 澄清层：`clarify` 节点不检索、不推荐，只问“按分数推荐 / 先讲政策”，并给出两个可点击选项。
 上下文继承：`runtime._prepare` 读取上一轮助手消息附件中的 `response_mode` 与 `recommendations`，写入 `previous_response_mode` / `previous_has_recommendations` / `previous_recommendations`；followup 使用 `FINALIZE_FOLLOWUP_SYSTEM` 基于上一轮卡片回答（如“这些院校学费多少”），不重新出卡片；要求“重排/再推荐/换一版”则走 recommend。
 双保险：`fuse` 后仅 `response_mode=recommend` 才进入 `recommend`；`recommend` 节点入口再校验一次（非推荐模式直接跳过）；`finalize` 对非推荐模式强制清空 `recommendations` 后才返回。
-结果：consult/followup 的 `final` 事件推荐为空，前端隐藏卡片；咨询模式仍使用 `FINALIZE_CONSULT_SYSTEM` 与已核实的折算口径（如湖南美术与设计类：文化×30% + 专业×70%）。规则回归用例见 [scripts/eval_router.py](../scripts/eval_router.py)（`32/32`）。
+结果：consult/followup 的 `final` 事件推荐为空，前端隐藏卡片；咨询模式仍使用 `FINALIZE_CONSULT_SYSTEM` 与已核实的折算口径（如湖南美术与设计类：文化×30% + 专业×70%）。
+
+**P2：日常聊天平衡与路由评测**：`chitchat` 正式纳入路由候选——规则层识别情绪/日常线索（好难、压力、焦虑、迷茫等），LLM 分类器也可输出 `chitchat`；命中后不进入画像/检索/推荐，直接走 `CHITCHAT_SYSTEM`（提示词要求先共情，不追问分数、不主动推荐）。只有存在明确办事诉求但信息不足时才落到 `clarify`。每次 intent 写结构化日志 `router_decision {...}`（含 mode/source/confidence/signals/category/query_hash），并追加一行到 `logs/router_decisions.jsonl`；可用 [scripts/aggregate_router_logs.py](../scripts/aggregate_router_logs.py) 聚合观察模式分布、来源、低置信度占比与 chitchat/recommend/consult 平衡（也兼容 `.tmp/backend.log` 文本日志，含被控制台折行的 JSON）。规则回归集扩展到 `scripts/router_cases.json` 的 77 条，[scripts/eval_router.py](../scripts/eval_router.py) 输出 `77/77` 与模式分布。按需求不加用户反馈按钮。
 `finalize` 会把「SQL 结构化推荐」与「RAG+Web 整合后的证据池」一起交给模型生成答复；即便两路检索都没有证据，仍基于 SQL 与画像作答；证据只用于修正事实与风险判断，不产生引用标记。
 
 **稳健性 / 可观测（2026-12 调整）**：应用启动时在后台线程预热 Agent 运行时（`ensure_ready` + embedding 探测），不阻塞启动，同时消除首个请求的初始化等待；补搜默认关闭（`ENABLE_REFLECT=false`）。每个图节点执行完成后通过 SSE 发出 `{"type":"timing","node":...,"elapsed_ms":...}`，并写结构化日志 `node_timing {...}`（含 `thread_id`、`iteration`；失败含 `error`；节点 ≥5s / 请求 ≥15s 标 `slow=true`）；请求结束另有 `node=total` 的端到端耗时。`finalize` 改为流式：逐段 SSE 发出 `{"type":"answer_delta","delta":"..."}`，结束时 `final` 事件仍带完整答案（前端收到 delta 后实时渲染，收到 final 后以完整答案覆盖）。

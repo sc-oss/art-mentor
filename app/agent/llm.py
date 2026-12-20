@@ -216,6 +216,11 @@ class MockChatModel:
             for keyword in ("怎么折算", "怎么算", "各占多少", "是什么", "条件", "规则", "政策", "区别", "就业")
         ):
             mode, confidence = "consult", 0.9
+        elif any(
+            keyword in query
+            for keyword in ("好难", "好累", "压力", "焦虑", "难过", "心情", "烦", "崩溃", "想哭", "开心", "迷茫", "摆烂")
+        ):
+            mode, confidence = "chitchat", 0.85
         else:
             mode, confidence = "clarify", 0.3
         return json.dumps(

@@ -88,10 +88,13 @@ def _timed_node(
 
 
 def route_after_intent(state: VolunteerState) -> str:
-    """意图分流：clarify 先追问；不相关走闲聊，其余走志愿填报主链路。"""
-    if str(state.get("response_mode") or "") == "clarify":
+    """意图分流：clarify 先追问；chitchat 走闲聊，其余走志愿填报主链路。"""
+    mode = str(state.get("response_mode") or "")
+    if mode == "clarify":
         return "clarify"
-    return "chitchat" if str(state.get("route") or "") == "chitchat" else "volunteer"
+    if mode == "chitchat" or str(state.get("route") or "") == "chitchat":
+        return "chitchat"
+    return "volunteer"
 
 
 def route_after_fuse(state: VolunteerState) -> str:

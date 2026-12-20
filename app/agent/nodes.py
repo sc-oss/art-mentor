@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -26,6 +27,7 @@ from langchain_core.runnables import RunnableConfig
 from .config import AppConfig
 from .llm import LLMError, build_chat_model, invoke_text, stream_text, task_prompt
 from .rag import RAGSystem
+from .route_log import append_route_decision
 from .scores import (
     CATEGORY_MAJORS,
     get_primary_year,
@@ -110,7 +112,6 @@ RECOMMEND_HINTS = (
     "哪个学校", "哪个院校", "冲稳保", "排一下", "排一版", "重排", "重新排",
     "再排", "换一版", "换一批", "补充几所", "加几所", "志愿方案", "志愿表",
     "报志愿", "填报志愿", "怎么填志愿", "报考哪些学校", "报哪些学校", "帮我排",
-    "能上哪", "能报哪", "能上什么", "能报什么", "可以上什么", "可以报什么",
     "适合我的学校", "选大学",
 )
 CONSULT_HINTS = (
@@ -149,6 +150,12 @@ _FOLLOWUP_ACTION_RE = re.compile(
     r"重排|重新排|再排|换一版|换一批|换几所|再推荐|再给我|补充几所|加几所|重新推荐"
     r"|调整.{0,4}梯度|再来一版|重新给|重新选|再筛"
 )
+#: 日常闲聊 / 情绪倾诉线索（没有明确办事诉求时优先聊天，平衡推荐与陪伴）
+_CHITCHAT_CUES = (
+    "好难", "好累", "累了", "压力", "焦虑", "难过", "心情", "烦", "崩溃",
+    "想哭", "哭了", "呜呜", "不开心", "开心", "高兴", "加油", "安慰",
+    "emo", "摆烂", "迷茫", "没动力", "陪我聊", "聊聊天",
+)
 #: 规则层无法确定时调用 LLM 分类器的最低置信度
 ROUTER_CONFIDENCE_THRESHOLD = 0.8
 _CATEGORY_ALIASES = (
@@ -160,6 +167,8 @@ _CATEGORY_ALIASES = (
     ("书法类", ("书法类", "书法")),
 )
 _SCORE_HINT_RE = re.compile(r"(?<!\d)\d{2,3}(?!\d)")
+#: 闲聊回复里偶发的内部引用标记（如 (WEB1_1-1)），不面向用户展示
+_CITATION_MARKER_RE = re.compile(r"[（(]?(?:WEB|LOC)[0-9A-Za-z_\-]+[）)]?")
 
 
 def _route_decision(
@@ -242,15 +251,20 @@ def rule_route_decision(
         return _route_decision(
             "consult", 0.9, ["consult_hint"] + consult_hits[:3], source="rule"
         )
+    if category == "闲聊":
+        return _route_decision("chitchat", 0.9, ["chitchat_category"], source="rule")
+    if any(cue in text for cue in _CHITCHAT_CUES):
+        # 没有明确办事诉求的情绪/日常表达 → 先聊天共情，不强行进入推荐或澄清
+        return _route_decision("chitchat", 0.8, ["chitchat_cue"], source="rule")
     if category in {"政策咨询", "分数折算", "专业选择"}:
         return _route_decision(
             "consult", 0.8, [f"consult_category:{category}"], source="rule"
         )
     if category in {"院校推荐", "志愿填报"}:
-        # 仅靠意图分类不足以直接推卡片（如“艺考好难/只给分数”）；置信度低于阈值，
-        # 交给 LLM 路由分类器再确认，避免误推。
+        # 仅靠意图分类不足以直接推卡片（如“只给分数/帮我看看”）；低置信度交给
+        # LLM 路由分类器再确认。这里先返回 clarify 占位，避免规则层误判成已确定推荐。
         return _route_decision(
-            "recommend", 0.7, [f"recommend_category_tentative:{category}"], source="rule"
+            "clarify", 0.7, [f"recommend_category_tentative:{category}"], source="rule"
         )
     signals = ["uncertain"]
     if previous_response_mode:
@@ -607,7 +621,7 @@ class VolunteerNodes:
         if not mode:
             signals.append("missing_mode")
             return _route_decision("clarify", 0.0, signals, source="llm")
-        if mode not in {"recommend", "consult", "followup", "clarify"}:
+        if mode not in {"recommend", "consult", "followup", "clarify", "chitchat"}:
             signals.append(f"invalid_mode:{mode}")
             return _route_decision("clarify", 0.0, signals, source="llm")
         if payload.get("negates_recommend") and mode != "followup":
@@ -676,7 +690,10 @@ class VolunteerNodes:
             if float(route_decision.get("confidence", 0.0)) < ROUTER_CONFIDENCE_THRESHOLD:
                 route_decision = self._classify_response_mode(query, state, route_decision)
         response_mode = str(route_decision["response_mode"])
-        if related and response_mode in {"consult", "clarify", "followup"} and category in {"志愿填报", "院校推荐"}:
+        if response_mode == "chitchat":
+            route = "chitchat"
+            category = "闲聊"
+        elif related and response_mode in {"consult", "clarify", "followup"} and category in {"志愿填报", "院校推荐"}:
             if response_mode == "consult":
                 category = (
                     "分数折算"
@@ -698,6 +715,22 @@ class VolunteerNodes:
             route_decision["signals"],
             reason,
         )
+        route_record = {
+            "route": route,
+            "category": category,
+            "response_mode": response_mode,
+            "router_source": route_decision["source"],
+            "router_confidence": route_decision["confidence"],
+            "router_signals": route_decision["signals"],
+            "previous_response_mode": str(state.get("previous_response_mode") or ""),
+            "previous_has_recommendations": bool(
+                state.get("previous_has_recommendations")
+            ),
+            "query_hash": hashlib.sha256(query.encode("utf-8")).hexdigest()[:12],
+            "query_len": len(query),
+        }
+        append_route_decision(route_record)
+        logger.info("router_decision %s", json.dumps(route_record, ensure_ascii=False))
         self._emit(
             config,
             {
@@ -784,6 +817,7 @@ class VolunteerNodes:
                 "你好，我是艺愿。随时可以聊，也随时可以把你的省份、科类、文化课与统考成绩告诉我，"
                 "我帮你把志愿梯度排一版。"
             )
+        answer = _CITATION_MARKER_RE.sub("", answer).strip()
         return {
             "answer": answer,
             "answer_markdown": answer,

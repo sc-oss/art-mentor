@@ -195,6 +195,11 @@ function buildFollowUps(source: {
   const province = source.profile?.province ?? profileDraft.value.province
   const category = source.profile?.category ?? profileDraft.value.category
   const scope = `${province ?? ''}${category ?? ''}` || '本省'
+  if (responseMode.value === 'chitchat') {
+    // 日常聊天 / 情绪倾诉：不追加政策或推荐类追问
+    followUps.value = chips.slice(0, 3)
+    return
+  }
   if (responseMode.value !== 'recommend') {
     // 政策/折算咨询：不要出现「重排推荐」「这些院校学费」之类无卡片的追问
     const consultFallbacks = [
