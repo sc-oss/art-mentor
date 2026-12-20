@@ -583,7 +583,7 @@ onBeforeUnmount(() => {
             <div class="chat-welcome-mark" aria-hidden="true">鲸</div>
             <h1>{{ welcomeGreeting }}</h1>
             <p class="chat-welcome-sub">
-              把分数、科类与意向专业告诉鲸导师，我来帮你查分数线、算综合分、做冲稳保志愿规划。
+              分数是风向，兴趣是罗盘。先聊聊你想去的城市和喜欢的专业，鲸导师陪你把这盘志愿棋一步步下稳。
             </p>
             <div class="chat-suggestions">
               <button
