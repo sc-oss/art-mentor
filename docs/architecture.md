@@ -44,14 +44,13 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
       ├─ create_initial_state(...)  ← 组装 VolunteerState
       └─ graph.stream(state, config, stream_mode="updates")
 ⑤ LangGraph 调度（关键：superstep 语义）
-      superstep 1: intent
+      superstep 1: intent（clarify/chitchat 直接到各自节点并 END；其余进入志愿主链路）
       superstep 2: profile
       superstep 3: plan
       superstep 4: web_search ∥ local_rag     ← 同一 superstep，真正的并行
       superstep 5: fuse                        ← 两条入边都满足才执行，故只执行一次
       superstep 6: recommend（仅 response_mode=recommend）或直接 finalize（consult/followup）
-      superstep 7: finalize（默认直通；仅 ENABLE_REFLECT=true 时可能走 reflect）
-      （若开启 reflect：回到 superstep 4，但 iteration+1，直到达到 max_iterations）
+      superstep 7: finalize（或 recommend 后 reflect，回到 superstep 4 补搜，iteration+1；仅 ENABLE_REFLECT=true 时可能）
 ⑥ 每个节点 emit phase/timing 事件（timing 含 elapsed_ms）→ SSE 下发
 ⑦ finalize 流式 emit answer_delta → 线程结束 → emit {"type":"final"} → emit {"type":"done"} → 主协程 break
 ⑧ finally: stop_event.set()（即使客户端已断开，也让线程尽快收尾）
@@ -76,12 +75,13 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 
 ---
 
-## 3. 十个节点各自干什么
+## 3. 十一个节点各自干什么
 
 | 节点 | 输入 | 做什么 | 写 state | 降级策略 |
 | --- | --- | --- | --- | --- |
-| `intent` | query | 判断是否与志愿填报相关 | `route` `intent_category` `intent_reason` | 正则关键词 `rule_intent()` |
-| `chitchat` | query | 普通对话（不相关分支） | `answer` | 固定兜底话术 |
+| `intent` | query + 上下文 | 规则 + LLM 分类，产出 `response_mode`（recommend/consult/followup/clarify/chitchat）与 `route` | `response_mode` `route` `intent_category` `intent_reason` | 正则规则层；LLM 不可用/低置信度落到 clarify |
+| `clarify` | query | 信息不足时追问（按分数推荐 / 先讲政策等），不检索、不推荐 | `answer` `follow_up_questions` | 固定追问话术 |
+| `chitchat` | query | 共情闲聊，不追问分数、不主动推荐 | `answer` | 固定兜底话术（鲸导师） |
 | `profile` | query+记忆 | 抽取/合并考生画像，补综合分估算；补全统考位次（官方）与综合分位次（模拟） | `profile` `profile_missing` `follow_up_questions` | 保留已有画像，missing 用固定字段表 |
 | `plan` | profile | 生成 web/local 两路检索词 | `plan` `search_plan` | `default_search_plan()` 规则生成 |
 | `web_search` | search_plan | 博查检索（默认限定 2026 日期范围）→ 结构化证据（可信度分级） | `web_evidence` `retrieval_stats` `web_search_trace` | 空结果继续跑 |
@@ -142,7 +142,7 @@ app/agent/     ← 领域逻辑：LangGraph 编排、提示词、检索、记忆
 | [state.py](../app/agent/state.py) | `VolunteerState` 定义、`create_initial_state`、reducer |
 | [prompts.py](../app/agent/prompts.py) | 9 个 system prompt，首行 `【任务:xxx】` 标签 |
 | [llm.py](../app/agent/llm.py) | 模型工厂（tongyi/openai/mock）、`invoke_text`、JSON 兜底、离线 Mock；辅助任务按 `fast_model` 选小模型 |
-| [nodes.py](../app/agent/nodes.py) | 10 个节点实现 + 规则意图/画像/检索计划 + JSON 解析 + 并行检索 |
+| [nodes.py](../app/agent/nodes.py) | 11 个节点实现 + 规则意图/画像/检索计划 + JSON 解析 + 并行检索 |
 | [graph.py](../app/agent/graph.py) | 节点注册、条件边、并行扇出/汇聚、编译 |
 | [runtime.py](../app/agent/runtime.py) | 运行时装配：记忆/rag/checkpointer/图，对外提供 stream/run/history |
 | [tools.py](../app/agent/tools.py) | 博查搜索、知识库检索（带进程内缓存）、综合分折算、检索计划兜底 |

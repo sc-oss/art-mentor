@@ -162,7 +162,7 @@ def build_graph(nodes: VolunteerNodes, checkpointer: Optional[Any] = None) -> An
     workflow.add_edge("finalize", END)
 
     compiled = workflow.compile(checkpointer=checkpointer)
-    logger.info("LangGraph 编译完成（节点数=%s，checkpointer=%s）", 10, bool(checkpointer))
+    logger.info("LangGraph 编译完成（节点数=%s，checkpointer=%s）", 11, bool(checkpointer))
     return compiled
 
 

@@ -16,16 +16,17 @@
 
 | 能力 | 说明 |
 | --- | --- |
-| 意图分流 | 关键词规则 + 模型判定双保险，输出 `volunteer` / `chitchat` 路由与理由 |
+| 意图分流 | 关键词规则 + `qwen-flash` 分类器 + 上下文继承，输出 `response_mode`：`recommend` / `consult` / `followup` / `clarify` / `chitchat`；不再使用 `need_recommend` |
 | 考生画像 | 从对话与历史记忆中抽取省份、科类、文化分、统考分/位次、意向专业与城市、优先策略，并落库长期记忆 |
 | 检索规划 | 由模型生成 web / local 两路检索词，失败时用规则兜底 |
 | 并行检索 | `plan` 同时扇出到 `web_search` 与 `local_rag`（同一 superstep），在 `fuse` 汇聚 |
-| 证据融合 | 去重、交叉验证、来源可靠性分级、冲突与时效审计，建立可追溯的引用 ID（`WEB1_1-1`、`LOC1_1-2`） |
-| 志愿推荐 | 位次法为主、线差法为辅，输出结构化冲稳保三档（院校 + 专业 + 参考分/位次 + 概率区间 + 理由 + 风险） |
-| 引用校验 | 正文中的引用 ID 会与来源索引比对，非法引用自动剔除，并在文末自动附「参考资料」 |
-| 补搜循环 | 证据不足且未达迭代上限时走 `reflect` 补搜一轮，`iteration` 收敛 |
+| 证据融合 | 去重、交叉验证、来源可靠性分级、冲突与时效审计，建立内部可追溯的引用 ID（`WEB1_1-2`、`LOC1_1-1`） |
+| 志愿推荐 | 位次法为主、线差法为辅，输出结构化冲稳保三档（院校 + 专业 + 参考分/位次 + 概率区间 + 理由 + 风险）；仅 `response_mode=recommend` 出卡片 |
+| 引用编号隔离 | `WEB/LOC` 编号只用于内部推理，不放入最终回答 prompt；最终答复、闲聊和历史消息展示层统一清理编号 |
+| 澄清与闲聊 | `clarify` 只追问不检索；`chitchat` 先共情、不追问分数、不主动推荐，两条路径均不生成卡片 |
+| 补搜循环 | `ENABLE_REFLECT=true`、证据不足且未达迭代上限时走 `reflect` 补搜一轮，`iteration` 收敛（默认关闭） |
 | 记忆 | 短期记忆（Redis / SQLite）+ 长期记忆（Postgres / SQLite）+ 考生画像，跨会话注入提示词 |
-| 流式 | SSE 逐事件推送 status / route / phase / profile / sources / recommendation / final / done |
+| 流式 | SSE 逐事件推送 status / route / phase / profile / sources / recommendation / answer_delta / timing / final / done |
 | 取消 | 客户端断开时通过 `stop_event` 协作式取消，不再空跑完整链路 |
 | 降级 | 任一外部依赖（Milvus / Postgres / Redis / 向量化 / 搜索）不可用时自动降级，链路不中断 |
 
@@ -35,25 +36,35 @@
 
 ### 2.1 LangGraph 流程
 
-```
+```text
 START
   │
-intent ──不相关──> chitchat ─────────────────────────────> END
-  │
- 相关
-  ▼
-profile ──> plan ─┬─> web_search（博查联网检索）─┐
-                  └─> local_rag（本地知识库检索）─┴─> fuse ──> recommend ─┬─> finalize ──> END
-                                                                          │
-                                                     仍有缺口且未达上限 ──┘
-                                                                          │
-                                              reflect ──> web_search / local_rag（补搜一轮）
+intent
+  ├─ response_mode=clarify ──────────────> clarify ───────────────────> END
+  ├─ response_mode=chitchat / 不相关 ────> chitchat ──────────────────> END
+  └─ 志愿主链路（recommend / consult / followup）
+        │
+        ▼
+      profile ──> plan ─┬─> web_search（博查联网检索）─┐
+                        └─> local_rag（本地知识库检索）─┴─> fuse
+                                                              │
+                          ┌───────────────────────────────────┴───────────────────────────┐
+                          │ response_mode=recommend                                   │ consult / followup
+                          ▼                                                           ▼
+                      recommend ──┬─> finalize ──> END                              finalize ──> END
+                                  │
+                                  └─ 仍有缺口且未达上限（ENABLE_REFLECT=true）
+                                          │
+                                          ▼
+                                      reflect ──> web_search / local_rag（补搜一轮，iteration+1）
 ```
 
+- 共 11 个节点：`intent`、`clarify`、`chitchat`、`profile`、`plan`、`web_search`、`local_rag`、`fuse`、`recommend`、`reflect`、`finalize`。
+- 意图分流：`intent` 先走规则层，低置信度再用 `qwen-flash`（`ROUTE_SYSTEM`）分类，并结合上一轮 `response_mode` / 推荐卡片做上下文继承；`clarify` 直接追问、`chitchat` 走共情闲聊，两者不进入画像/检索/推荐。
 - 并行扇出：`plan → web_search` 与 `plan → local_rag` 在同一 superstep 执行，`fuse` 每轮只触发一次（自检脚本会校验该不变量）。
-- 循环收敛：`recommend` 判断 `needs_more && iteration < max_iterations`，由 `reflect` 把 `iteration + 1`。
+- 作答模式：`fuse` 后仅 `response_mode=recommend` 进入 `recommend` 生成冲稳保卡片；`consult`（政策/折算/院校条件）与 `followup`（基于上一轮卡片追问）直接进 `finalize`，不生成新卡片。
+- 循环收敛：仅当 `ENABLE_REFLECT=true`（默认关闭）且 `needs_more && iteration < max_iterations` 时走 `reflect` 补搜，并把 `iteration + 1`。
 - 状态：`VolunteerState`（TypedDict），`messages` 使用 `add_messages` reducer；并行节点共写的 `retrieval_stats`、`phase` 也带 reducer，避免 LangGraph 并发写冲突。
-
 ### 2.2 目录结构
 
 ```
@@ -78,7 +89,7 @@ art-mentor/
 │     ├─ state.py              VolunteerState 与初始状态
 │     ├─ prompts.py            各节点提示词（含【任务:xxx】标签）
 │     ├─ llm.py                模型工厂（tongyi / openai / mock）
-│     ├─ nodes.py              10 个节点 + 规则兜底 + 引用校验
+│     ├─ nodes.py              11 个节点 + 规则兜底 + 引用编号隔离
 │     ├─ graph.py              StateGraph 编排与条件路由
 │     ├─ runtime.py            运行时装配（记忆/RAG/checkpointer/图）
 │     ├─ tools.py              博查搜索、知识库检索、综合分折算、检索计划兜底
