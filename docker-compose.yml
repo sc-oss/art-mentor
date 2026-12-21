@@ -13,6 +13,9 @@ services:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com/}
     image: art-mentor-app:latest
+    # 让容器可访问宿主机上的本地服务（如 11434 的 bge-m3 / Ollama）
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       HOST: 0.0.0.0
       PORT: 8080
