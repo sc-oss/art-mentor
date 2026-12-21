@@ -1,0 +1,6 @@
+# 容器构建相关文件必须保持 LF，避免 Windows 检出后 shebang 变成 #!/bin/sh\r
+*.sh text eol=lf
+Dockerfile text eol=lf
+docker/* text eol=lf
+docker-compose*.yml text eol=lf
+.dockerignore text eol=lf

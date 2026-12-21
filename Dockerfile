@@ -22,6 +22,7 @@ RUN npm run build-only
 # --------------------------------------------------------------------------- #
 FROM nginx:1.27-alpine AS web
 COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
+RUN sed -i 's/\r$//' /etc/nginx/conf.d/default.conf
 COPY --from=frontend /app/front/dist /usr/share/nginx/html
 EXPOSE 80
 
@@ -62,7 +63,8 @@ RUN mkdir -p data logs \
 
 COPY --from=frontend /app/front/dist ./front/dist
 COPY docker/entrypoint.sh /app/docker/entrypoint.sh
-RUN chmod +x /app/docker/entrypoint.sh
+RUN sed -i 's/\r$//' /app/docker/entrypoint.sh \
+    && chmod +x /app/docker/entrypoint.sh
 
 EXPOSE 8080
 
