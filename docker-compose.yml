@@ -9,6 +9,9 @@ services:
     build:
       context: .
       target: runtime
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com/}
     image: art-mentor-app:latest
     environment:
       HOST: 0.0.0.0
@@ -40,6 +43,8 @@ services:
     build:
       context: .
       target: web
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com/}
     image: art-mentor-web:latest
     depends_on:
       app:

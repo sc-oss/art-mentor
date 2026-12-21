@@ -61,6 +61,15 @@ docker compose logs -f app
 
 密钥只保存在服务器 `.env`，不要提交到 Git，也不要贴进日志。
 
+Docker 构建默认使用国内下载源（pip 清华镜像、npm npmmirror）；海外部署可在 `.env` 覆盖：
+
+```ini
+PIP_INDEX_URL=https://pypi.org/simple
+NPM_REGISTRY=https://registry.npmjs.org/
+```
+
+修改后重新执行 `docker compose build` / `docker compose up -d --build` 即可。
+
 ## 4. 数据卷与更新
 
 - 持久化卷：`art_mentor_data` 挂载到 `/app/data`，保存：

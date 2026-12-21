@@ -1,13 +1,18 @@
 # syntax=docker/dockerfile:1
 
+# 构建源：默认国内镜像；海外部署可在 .env 覆盖为官方源
+ARG NPM_REGISTRY=https://registry.npmmirror.com/
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+
 # --------------------------------------------------------------------------- #
 # 1) 前端构建
 # --------------------------------------------------------------------------- #
 FROM node:22-alpine AS frontend
+ARG NPM_REGISTRY
 WORKDIR /app/front
 
 COPY front/package.json front/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN npm ci --no-audit --no-fund --registry="$NPM_REGISTRY"
 
 COPY front/ ./
 RUN npm run build-only
@@ -24,6 +29,7 @@ EXPOSE 80
 # 3) 后端运行时：构建期生成 SQLite / 控制线 / 位次 / 语料，启动期灌 RAG
 # --------------------------------------------------------------------------- #
 FROM python:3.12-slim AS runtime
+ARG PIP_INDEX_URL
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -39,8 +45,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
-RUN python -m pip install --upgrade pip \
-    && python -m pip install -r requirements.txt
+RUN python -m pip install -r requirements.txt -i "$PIP_INDEX_URL"
 
 COPY . .
 
