@@ -116,14 +116,12 @@ art-mentor/
 ### 3.1 安装依赖
 
 ```powershell
-cd D:\projects\AI\art-mentor
+cd art-mentor
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-> 本机备注：Anaconda 的 `ensurepip` 在本机环境下会失败（安全软件拦截临时目录操作），
-> 可行做法是 `python -m venv --without-pip .venv`，再用基础解释器安装到该虚拟环境：
-> `python -m pip --python .venv\Scripts\python.exe install -r requirements.txt`。
+> Linux/macOS 把 `.venv\Scripts\python.exe` 换成 `.venv/bin/python`；服务器部署见 3.6。
 
 ### 3.2 配置
 
@@ -166,8 +164,7 @@ AUTH_SECRET=<随机长字符串>                      # 留空会自动生成到
 .venv\Scripts\python.exe main.py --port 9000 --reload
 ```
 
-> 端口说明：本机 **8000 已被其他进程占用**（绑定报 `WinError 10013`），因此默认使用 **8080**。
-> 如需更换，请同时修改 `.env` 的 `PORT` 与 `front/vite.config.ts` 里的代理地址。
+> 默认监听 `0.0.0.0:8080`（`HOST` / `PORT` 可在 `.env` 修改）；如需更换端口，请同时修改 `front/vite.config.ts` 里的开发代理地址。
 
 接口文档：<http://127.0.0.1:8080/docs>
 
