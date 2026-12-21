@@ -4,7 +4,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ApiError, fetchHealth, fetchHistory, fetchOptions, resetThread, streamChat } from '@/api/client'
 import ChatSidebar from '@/components/ChatSidebar.vue'
 import Composer from '@/components/Composer.vue'
-import ExtensionQuestions from '@/components/ExtensionQuestions.vue'
 import FollowUpChips from '@/components/FollowUpChips.vue'
 import MessageBubble from '@/components/MessageBubble.vue'
 import PhaseTimeline from '@/components/PhaseTimeline.vue'
@@ -113,6 +112,15 @@ const extensionQuestions = computed(() => {
   }
   const existing = new Set(followUps.value)
   return pool.filter((question) => !existing.has(question)).slice(0, 3)
+})
+
+/**
+ * 统一建议列表：同一时间只展示一组，避免“追问”和“扩展提问”重复出现。
+ * 优先本轮/后端追问；历史会话没有 followUps 时，才用扩展问题兜底。
+ */
+const displayedQuestions = computed(() => {
+  const chips = followUps.value.length > 0 ? followUps.value : extensionQuestions.value
+  return [...new Set(chips)].slice(0, 4)
 })
 
 /* ------------------------------------------------------------------ */
@@ -618,14 +626,8 @@ onBeforeUnmount(() => {
             />
 
             <FollowUpChips
-              v-if="!streaming && messages.length > 0 && followUps.length > 0"
-              :chips="followUps"
-              @pick="usePrompt"
-            />
-
-            <ExtensionQuestions
-              v-if="!streaming && extensionQuestions.length > 0"
-              :questions="extensionQuestions"
+              v-if="!streaming && messages.length > 0 && displayedQuestions.length > 0"
+              :chips="displayedQuestions"
               @pick="usePrompt"
             />
           </template>
