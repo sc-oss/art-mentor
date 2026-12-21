@@ -122,9 +122,9 @@ def classify(item: dict) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Windows 自带 OCR 分流图片")
-    parser.add_argument("--dir", default=r"D:\projects\AI\art-mentor\data\sources\hunan\images")
-    parser.add_argument("--json", default=r"D:\projects\AI\art-mentor\data\sources\hunan\ocr_scan.json")
-    parser.add_argument("--save-text", default=r"D:\projects\AI\art-mentor\data\sources\hunan\ocr_text")
+    parser.add_argument("--dir", default=str(Path(__file__).resolve().parents[1] / "data" / "sources" / "hunan" / "images"))
+    parser.add_argument("--json", default=str(Path(__file__).resolve().parents[1] / "data" / "sources" / "hunan" / "ocr_scan.json"))
+    parser.add_argument("--save-text", default=str(Path(__file__).resolve().parents[1] / "data" / "sources" / "hunan" / "ocr_text"))
     args = parser.parse_args(argv)
 
     img_dir = Path(args.dir)

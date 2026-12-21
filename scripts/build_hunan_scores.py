@@ -26,8 +26,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-DOCS = Path(r"D:\projects\AI\art-mentor\docs")
-DB_PATH = Path(r"D:\projects\AI\art-mentor\data\hunan_scores.sqlite")
+DOCS = (Path(__file__).resolve().parents[1] / "docs")
+DB_PATH = (Path(__file__).resolve().parents[1] / "data" / "hunan_scores.sqlite")
 
 # --------------------------------------------------------------------------- #
 # 类别归一化：22 种原始写法 -> 标准统考类别

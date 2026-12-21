@@ -7,7 +7,7 @@
 import re
 from pathlib import Path
 
-BASE = Path(r"D:\projects\AI\art-mentor\data\sources\hunan")
+BASE = (Path(__file__).resolve().parents[1] / "data" / "sources" / "hunan")
 
 
 def strip_tags(html: str) -> str:

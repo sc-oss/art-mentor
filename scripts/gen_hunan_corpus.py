@@ -15,8 +15,8 @@ from collections import defaultdict
 from datetime import date
 from pathlib import Path
 
-DB = Path(r"D:\projects\AI\art-mentor\data\hunan_scores.sqlite")
-OUT = Path(r"D:\projects\AI\art-mentor\data\corpus_hunan")
+DB = (Path(__file__).resolve().parents[1] / "data" / "hunan_scores.sqlite")
+OUT = (Path(__file__).resolve().parents[1] / "data" / "corpus_hunan")
 
 FORMULA = {
     "播音与主持类": "综合成绩 = 高考文化成绩（含政策性加分）+ 专业统考成绩",

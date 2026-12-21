@@ -269,7 +269,7 @@ def download_source(client: httpx.Client, src: Dict[str, Any], out_dir: Path, im
 
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="下载湖南艺术类志愿填报 RAG 数据源")
-    parser.add_argument("--out", default=r"D:\projects\AI\art-mentor\data\sources\hunan")
+    parser.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "data" / "sources" / "hunan"))
     parser.add_argument("--only", nargs="*", default=None, help="只下载指定 key")
     args = parser.parse_args(argv)
 

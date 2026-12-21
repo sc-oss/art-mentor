@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-DB_PATH = Path(r"D:\projects\AI\art-mentor\data\hunan_scores.sqlite")
+DB_PATH = (Path(__file__).resolve().parents[1] / "data" / "hunan_scores.sqlite")
 
 # --------------------------------------------------------------------------- #
 # 从三张考试院表格截图逐项录入（2024 / 2025 / 2026）

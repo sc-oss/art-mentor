@@ -19,7 +19,7 @@ import sqlite3
 from collections import defaultdict
 from pathlib import Path
 
-DB = Path(r"D:\projects\AI\art-mentor\data\hunan_scores.sqlite")
+DB = (Path(__file__).resolve().parents[1] / "data" / "hunan_scores.sqlite")
 
 
 def connect():

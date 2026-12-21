@@ -10,8 +10,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-DB = Path(r"D:\projects\AI\art-mentor\data\hunan_scores.sqlite")
-OUT = Path(r"D:\projects\AI\art-mentor\data\corpus_hunan")
+DB = (Path(__file__).resolve().parents[1] / "data" / "hunan_scores.sqlite")
+OUT = (Path(__file__).resolve().parents[1] / "data" / "corpus_hunan")
 
 FORMULA_NOTE = (
     "综合成绩公式：音乐/舞蹈/表(导)演/美术与设计/书法/戏曲(专科) = 文化成绩×30% + 专业统考成绩×70%；"

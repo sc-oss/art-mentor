@@ -62,7 +62,10 @@ art-mentor/
 ├─ config.json                 非敏感配置（与 .env 互补，环境变量优先）
 ├─ .env / .env.example         密钥与开关
 ├─ requirements.txt            依赖清单
-├─ docker-compose.yml          可选：Milvus + Postgres + Redis + MinIO + etcd
+├─ Dockerfile                  多阶段构建：前端 + 后端（内含 Nginx web 目标）
+├─ docker-compose.yml          一键部署：app + web（Nginx）
+├─ docker-compose.infra.yml    可选外部服务：Milvus + Postgres + Redis + MinIO + etcd
+├─ docker/                     容器 entrypoint 与 Nginx 配置
 ├─ app/
 │  ├─ app_main.py              FastAPI 装配（CORS / lifespan / 路由注册）
 │  ├─ backend/
@@ -146,6 +149,19 @@ npm run dev            # http://127.0.0.1:5173（已配置 /api 与 /health 代�
 npm run build          # 生产构建
 ```
 
+### 3.6 生产部署（Docker Compose 一键部署）
+
+服务器安装 Docker 后，只需要配置 `.env` 并启动：
+
+```bash
+git clone https://github.com/sc-oss/art-mentor.git
+cd art-mentor
+cp .env.example .env   # 填 DASHSCOPE_API_KEY / BOCHA_API_KEY / ADMIN_PASSWORD / AUTH_SECRET
+docker compose up -d --build
+```
+
+首次构建会自动生成湖南 SQLite / 控制线 / 位次 / 摘要语料；首次启动会自动建立 RAG 索引。前端、Nginx 反代、健康检查与数据卷均已包含。详见 [docs/deploy.md](docs/deploy.md)。
+
 ---
 
 ## 4. 接口一览
@@ -207,8 +223,8 @@ npm run build          # 生产构建
 | 向量化 | DashScope `text-embedding-v1`（1536 维） | 关键词检索（中文二元组 + 子串） | 自动 |
 | 联网搜索 | 博查 Bocha | 空结果 + 审计提示 | `WEB_SEARCH_PROVIDER` |
 
-`docker compose up -d` 可一键拉起 Milvus + Postgres + Redis（见 `docker-compose.yml`），
-把地址填进 `.env` 后重启后端即自动切换；`GET /health/deep` 会显示**实际生效**的后端。
+`docker compose -f docker-compose.infra.yml up -d` 可拉起 Milvus + Postgres + Redis（见 `docker-compose.infra.yml`），
+把地址填进 `.env` 后重启后端即自动切换；`GET /health/deep` 会显示**实际生效**的后端。默认 `docker-compose.yml` 只启动应用与 Nginx，不会拉起这些重服务。
 
 ---
 
