@@ -445,9 +445,10 @@ async function send() {
           void scrollToBottom()
         },
         onRecommendation: (event) => {
+          // 先暂存推荐，等 final 到达后再和正文一起写入消息；
+          // 避免回答正文还在流式生成时卡片就提前出现。
           finalRecommendations = event.recommendations
           finalSummary = event.summary || finalSummary
-          updateAssistant({ recommendations: event.recommendations, summary: event.summary })
           void scrollToBottom()
         },
         onAnswerDelta: (event) => {
